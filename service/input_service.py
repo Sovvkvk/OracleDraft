@@ -4,7 +4,11 @@ import requests
 
 # ingest all static data
 def load_all_static_data():
-    return sql_methods.run_full_ingest()
+    flag = 1
+    while flag:
+        if sql_methods.run_full_ingest() == 1:
+            flag = 0
+    return 1
 
 
 # load the player into sql

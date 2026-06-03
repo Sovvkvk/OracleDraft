@@ -1,6 +1,6 @@
 import sql_methods
 
-# print(sql_methods.run_full_ingest())
+print(sql_methods.run_full_ingest())
 
 
 # print(sql_methods.full_player_ingest(964736373))

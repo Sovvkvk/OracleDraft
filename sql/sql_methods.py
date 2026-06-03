@@ -564,47 +564,43 @@ def initialize_allTABLE(cur):
 
     if "hero_rank_stats" not in existing_table_names:
         cur.execute("""CREATE TABLE hero_rank_stats(
-            run_id INTEGER NOT NULL,
             hero_id INTEGER NOT NULL,
             rank_bucket TEXT NOT NULL,
             pick_count INTEGER NOT NULL,
             win_count INTEGER NOT NULL,
 
-            PRIMARY KEY(run_id, hero_id, rank_bucket)
+            PRIMARY KEY(hero_id, rank_bucket)
             )""")
 
     if "hero_item_popularity" not in existing_table_names:
         cur.execute("""CREATE TABLE hero_item_popularity(
-            run_id INTEGER NOT NULL,
             hero_id INTEGER NOT NULL,
             game_stage TEXT NOT NULL,
             item_key TEXT NOT NULL,
             item_count INTEGER NOT NULL,
 
-            PRIMARY KEY(run_id, hero_id, game_stage, item_key)
+            PRIMARY KEY(hero_id, game_stage, item_key)
             )""")
 
     if "hero_durations" not in existing_table_names:
         cur.execute("""CREATE TABLE hero_durations(
-            run_id INTEGER NOT NULL,
             hero_id INTEGER NOT NULL,
             duration_bin INTEGER NOT NULL,
             games_played INTEGER NOT NULL,
             wins INTEGER NOT NULL,
 
-            PRIMARY KEY(run_id, hero_id, duration_bin)
+            PRIMARY KEY(hero_id, duration_bin)
             )""")
 
     if "hero_benchmarks" not in existing_table_names:
         cur.execute("""CREATE TABLE hero_benchmarks(
-            run_id INTEGER NOT NULL,
             hero_id INTEGER NOT NULL,
             benchmark_key TEXT NOT NULL,
             percentile REAL NOT NULL,
             benchmark_value REAL NOT NULL,
 
             CHECK(percentile >= 0 AND percentile <= 1),
-            PRIMARY KEY(run_id, hero_id, benchmark_key, percentile)
+            PRIMARY KEY(hero_id, benchmark_key, percentile)
             )""")
 
     if "matches" not in existing_table_names:
@@ -657,7 +653,6 @@ def initialize_allTABLE(cur):
 
     if "hero_matchups" not in existing_table_names:
         cur.execute("""CREATE TABLE hero_matchups(
-            run_id INTEGER NOT NULL,
             hero_a_id INTEGER NOT NULL,
             hero_b_id INTEGER NOT NULL,
             games_played INTEGER NOT NULL,
@@ -668,7 +663,7 @@ def initialize_allTABLE(cur):
             CHECK(games_played>=wins_for_a),
             CHECK(raw_winrate>=0 AND raw_winrate<=1),
             
-            PRIMARY KEY(run_id, hero_a_id, hero_b_id)
+            PRIMARY KEY(hero_a_id, hero_b_id)
             
             )""")
 
@@ -678,11 +673,10 @@ def initialize_allTABLE(cur):
 # TABLE: dataset_runs
 
 
-def start_new_lifecycle(run_id, source, notes, cur):
+def start_new_lifecycle(source, notes, cur):
     """Insert a new dataset run row in the running state.
 
     Args:
-        run_id: Integer identifier for the new dataset run.
         source: Data source label (for example, "opendota").
         notes: Free-text notes attached to the run row.
         cur: sqlite3 cursor within the active ingestion transaction.
@@ -693,14 +687,14 @@ def start_new_lifecycle(run_id, source, notes, cur):
 
     cur.execute(
         """
-                INSERT INTO dataset_runs (run_id, source, started_at, notes, status) 
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO dataset_runs (source, started_at, notes, status) 
+                VALUES (?, ?, ?, ?)
                 
                 """,
-        (run_id, source, datetime.now(timezone.utc), notes, "running"),
+        (source, datetime.now(timezone.utc), notes, "running"),
     )
 
-    return run_id
+    return cur.lastrowid
 
 
 def get_current_run_id(cur):
@@ -1008,11 +1002,10 @@ def get_all_hero_matchups():
     return 1
 
 
-def ingest_hero_matchups(run_id, hero_a_id, cur):
+def ingest_hero_matchups(hero_a_id, cur):
     """Load one hero's cached matchup file and write rows into SQLite.
 
     Args:
-        run_id: Dataset run identifier for this snapshot.
         hero_a_id: Subject hero ID whose matchup rows are ingested.
         cur: sqlite3 cursor within the active ingestion transaction.
 
@@ -1043,13 +1036,12 @@ def ingest_hero_matchups(run_id, hero_a_id, cur):
             """
                     INSERT OR REPLACE INTO hero_matchups
                     (
-                        run_id, hero_a_id, hero_b_id, games_played,
+                        hero_a_id, hero_b_id, games_played,
                         wins_for_a, raw_winrate
                     )
-                    VALUES(?, ?, ?, ?, ?, ?)
+                    VALUES(?, ?, ?, ?, ?)
                     """,
             (
-                run_id,
                 hero_a_id,
                 matchup["hero_id"],
                 matchup["games_played"],
@@ -1066,11 +1058,10 @@ def ingest_hero_matchups(run_id, hero_a_id, cur):
     return count_change
 
 
-def ingest_all_hero_matchups(run_id, cur):
+def ingest_all_hero_matchups(cur):
     """Ingest matchup rows for every cached hero while the run is active.
 
     Args:
-        run_id: Dataset run identifier for this snapshot.
         cur: SQLite cursor within the active ingestion transaction.
     """
 
@@ -1089,7 +1080,7 @@ def ingest_all_hero_matchups(run_id, cur):
         if get_status(cur) != "running":
             return 0
 
-        if not ingest_hero_matchups(run_id, hero["id"], cur):
+        if not ingest_hero_matchups(hero["id"], cur):
             print(
                 f"ingest_all_hero_matchups: Fail to ingest matchups for hero_id={hero['id']}."
             )
@@ -1246,7 +1237,7 @@ def ingest_player_matches(cur, account_id):
 # TABLE hero_rank_stats
 
 
-def ingest_all_hero_rank_stats(cur, run_id):
+def ingest_all_hero_rank_stats(cur):
     hero_stats = _hero_stats_cache_path()
 
     if not hero_stats.exists():
@@ -1268,13 +1259,13 @@ def ingest_all_hero_rank_stats(cur, run_id):
                 """
                     INSERT OR REPLACE INTO hero_rank_stats
                     (
-                        run_id, hero_id, rank_bucket, pick_count, win_count
+                        hero_id, rank_bucket, pick_count, win_count
                     
                     )
-                    VALUES(?, ?, ?, ?, ?)
+                    VALUES(?, ?, ?, ?)
                 
                     """,
-                (run_id, stat["id"], rank, stat[f"{rank}_pick"], stat[f"{rank}_win"]),
+                (stat["id"], rank, stat[f"{rank}_pick"], stat[f"{rank}_win"]),
             )
 
     return 1
@@ -1340,7 +1331,7 @@ def get_all_hero_item_popularity():
     return 1
 
 
-def ingest_hero_item_popularity(cur, run_id, hero_id):
+def ingest_hero_item_popularity(cur, hero_id):
     path = _hero_item_popularity_cache_path(hero_id)
 
     if not path.exists():
@@ -1366,12 +1357,11 @@ def ingest_hero_item_popularity(cur, run_id, hero_id):
             """
                     INSERT OR REPLACE INTO hero_item_popularity
                     (
-                        run_id, hero_id, game_stage, item_key, item_count
+                        hero_id, game_stage, item_key, item_count
                     )
-                    VALUES(?, ?, ?, ?, ?)
+                    VALUES(?, ?, ?, ?)
                     """,
             (
-                run_id,
                 hero_id,
                 "start",
                 int(item),
@@ -1384,12 +1374,11 @@ def ingest_hero_item_popularity(cur, run_id, hero_id):
             """
                     INSERT OR REPLACE INTO hero_item_popularity
                     (
-                        run_id, hero_id, game_stage, item_key, item_count
+                        hero_id, game_stage, item_key, item_count
                     )
-                    VALUES(?, ?, ?, ?, ?)
+                    VALUES(?, ?, ?, ?)
                     """,
             (
-                run_id,
                 hero_id,
                 "early",
                 int(item),
@@ -1402,12 +1391,11 @@ def ingest_hero_item_popularity(cur, run_id, hero_id):
             """
                     INSERT OR REPLACE INTO hero_item_popularity
                     (
-                        run_id, hero_id, game_stage, item_key, item_count
+                        hero_id, game_stage, item_key, item_count
                     )
-                    VALUES(?, ?, ?, ?, ?)
+                    VALUES(?, ?, ?, ?)
                     """,
             (
-                run_id,
                 hero_id,
                 "mid",
                 int(item),
@@ -1420,12 +1408,11 @@ def ingest_hero_item_popularity(cur, run_id, hero_id):
             """
                     INSERT OR REPLACE INTO hero_item_popularity
                     (
-                        run_id, hero_id, game_stage, item_key, item_count
+                        hero_id, game_stage, item_key, item_count
                     )
-                    VALUES(?, ?, ?, ?, ?)
+                    VALUES(?, ?, ?, ?)
                     """,
             (
-                run_id,
                 hero_id,
                 "late",
                 int(item),
@@ -1436,14 +1423,14 @@ def ingest_hero_item_popularity(cur, run_id, hero_id):
     return 1
 
 
-def ingest_all_hero_item_popularity(cur, run_id):
+def ingest_all_hero_item_popularity(cur):
     cur.execute("""
                 SELECT hero_id FROM heroes
                 """)
     hero_ids = cur.fetchall()
 
     for row in hero_ids:
-        if not ingest_hero_item_popularity(cur, run_id, row[0]):
+        if not ingest_hero_item_popularity(cur, row[0]):
             print(
                 "ingest_all_hero_item_popularity: Fail to ingest hero item popularity."
             )
@@ -1501,7 +1488,7 @@ def get_all_hero_durations():
     return 1
 
 
-def ingest_hero_durations(cur, run_id, hero_id):
+def ingest_hero_durations(cur, hero_id):
     path = _hero_durations_cashe_path(hero_id)
 
     if not path.exists():
@@ -1523,12 +1510,11 @@ def ingest_hero_durations(cur, run_id, hero_id):
             """
                     INSERT OR REPLACE INTO hero_durations
                     (
-                        run_id, hero_id, duration_bin, games_played, wins
+                        hero_id, duration_bin, games_played, wins
                     )
-                    VALUES(?, ?, ?, ?, ?)
+                    VALUES(?, ?, ?, ?)
                     """,
             (
-                run_id,
                 hero_id,
                 duration["duration_bin"],
                 duration["games_played"],
@@ -1539,14 +1525,14 @@ def ingest_hero_durations(cur, run_id, hero_id):
     return 1
 
 
-def ingest_all_hero_durations(cur, run_id):
+def ingest_all_hero_durations(cur):
     cur.execute("""
                 SELECT hero_id FROM heroes
                 """)
     hero_ids = cur.fetchall()
 
     for row in hero_ids:
-        if not ingest_hero_durations(cur, run_id, row[0]):
+        if not ingest_hero_durations(cur, row[0]):
             print("ingest_all_hero_durations: Fail to ingest hero durations.")
             return 0
 
@@ -1597,7 +1583,7 @@ def get_all_hero_benchmarks():
     return 1
 
 
-def ingest_hero_benchmarks(cur, run_id, hero_id):
+def ingest_hero_benchmarks(cur, hero_id):
     path = _hero_benchmarks_cashe_path(hero_id)
 
     if not path.exists():
@@ -1633,12 +1619,11 @@ def ingest_hero_benchmarks(cur, run_id, hero_id):
                 """
                         INSERT OR REPLACE INTO hero_benchmarks
                         (
-                            run_id, hero_id, benchmark_key, percentile, benchmark_value
+                            hero_id, benchmark_key, percentile, benchmark_value
                         )
-                        VALUES(?, ?, ?, ?, ?)
+                        VALUES(?, ?, ?, ?)
                         """,
                 (
-                    run_id,
                     hero_id,
                     benchmark_key,
                     benchmark["percentile"],
@@ -1649,14 +1634,14 @@ def ingest_hero_benchmarks(cur, run_id, hero_id):
     return 1
 
 
-def ingest_all_hero_benchmarks(cur, run_id):
+def ingest_all_hero_benchmarks(cur):
     cur.execute("""
                 SELECT hero_id FROM heroes
                 """)
     hero_ids = cur.fetchall()
 
     for row in hero_ids:
-        if not ingest_hero_benchmarks(cur, run_id, row[0]):
+        if not ingest_hero_benchmarks(cur, row[0]):
             print("ingest_all_hero_benchmarks: Fail to ingest hero benchmarks.")
             return 0
 
@@ -2299,12 +2284,10 @@ def run_full_ingest():
 
     initialize_allTABLE(cur)
 
-    run_id = get_current_run_id(cur) + 1
-
     source = "opendota"
     note = "showkvk"
 
-    start_new_lifecycle(run_id, source, note, cur)
+    start_new_lifecycle(source, note, cur)
 
     if not get_all_from_api("all"):
         current_life_failed(cur)
@@ -2321,35 +2304,35 @@ def run_full_ingest():
         con.close()
         return 0
 
-    ingest_all_hero_matchups(run_id, cur)
+    ingest_all_hero_matchups(cur)
 
     if not check_lifecycle_ok(cur):
         con.commit()
         con.close()
         return 0
 
-    ingest_all_hero_rank_stats(cur, run_id)
+    ingest_all_hero_rank_stats(cur)
 
     if not check_lifecycle_ok(cur):
         con.commit()
         con.close()
         return 0
 
-    ingest_all_hero_item_popularity(cur, run_id)
+    ingest_all_hero_item_popularity(cur)
 
     if not check_lifecycle_ok(cur):
         con.commit()
         con.close()
         return 0
 
-    ingest_all_hero_durations(cur, run_id)
+    ingest_all_hero_durations(cur)
 
     if not check_lifecycle_ok(cur):
         con.commit()
         con.close()
         return 0
 
-    ingest_all_hero_benchmarks(cur, run_id)
+    ingest_all_hero_benchmarks(cur)
 
     if not check_lifecycle_ok(cur):
         con.commit()
@@ -2365,14 +2348,6 @@ def run_full_ingest():
 def clear_sql_trash():
     con = sqlite3.connect(PATH)
     cur = con.cursor()
-
-    run_tables = (
-        "hero_matchups",
-        "hero_rank_stats",
-        "hero_item_popularity",
-        "hero_durations",
-        "hero_benchmarks",
-    )
 
     try:
         cur.execute("""
@@ -2398,55 +2373,6 @@ def clear_sql_trash():
             """,
             kept_run_ids,
         )
-
-        for table in run_tables:
-            cur.execute(
-                f"""
-                DELETE FROM {table}
-                WHERE run_id NOT IN ({placeholders})
-                """,
-                kept_run_ids,
-            )
-
-        run_id_mapping = {old_run_id: new_run_id for new_run_id, old_run_id in enumerate(kept_run_ids, start=1)}
-
-        for old_run_id, new_run_id in run_id_mapping.items():
-            if old_run_id == new_run_id:
-                continue
-
-            cur.execute(
-                """
-                UPDATE dataset_runs
-                SET run_id = ?
-                WHERE run_id = ?
-                """,
-                (-new_run_id, old_run_id),
-            )
-
-            for table in run_tables:
-                cur.execute(
-                    f"""
-                    UPDATE {table}
-                    SET run_id = ?
-                    WHERE run_id = ?
-                    """,
-                    (-new_run_id, old_run_id),
-                )
-
-        cur.execute("""
-                    UPDATE dataset_runs
-                    SET run_id = -run_id
-                    WHERE run_id < 0
-                    """)
-
-        for table in run_tables:
-            cur.execute(
-                f"""
-                UPDATE {table}
-                SET run_id = -run_id
-                WHERE run_id < 0
-                """
-            )
 
         con.commit()
         con.close()
