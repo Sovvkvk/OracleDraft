@@ -3,7 +3,7 @@ import sql_methods
 # rint(sql_methods.run_full_ingest())
 
 
-# print(sql_methods.full_player_ingest(964736373))
+# print(sql_methods.full_player_ingest(86717817))
 
 # print(sql_methods.clear_all_players())
 
