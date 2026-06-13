@@ -11,6 +11,8 @@ use std::os::windows::process::CommandExt;
 use serde::Serialize;
 use serde_json::Value;
 
+pub mod service;
+
 const LOCAL_API_BASE: &str = "http://127.0.0.1:8010";
 const LOCAL_API_ROUTES_URL: &str = "http://127.0.0.1:8010/routes";
 

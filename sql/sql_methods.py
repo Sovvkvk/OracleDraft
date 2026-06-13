@@ -1,28 +1,36 @@
-import sqlite3
+"""Build and refresh the local OpenDota hero data tables.
 
+This module is intentionally small: it owns only the SQLite tables required for
+the current hero-data foundation:
+
+- heroes
+- hero_matchups
+- hero_rank_stats
+- hero_benchmarks
+
+The old lifecycle/checker model based on dataset_runs is not part of this file
+anymore. Public functions return 1 for success and 0 for failure, and
+run_full_ingest uses a normal SQLite transaction with rollback on the first
+failed step.
+
+Cached API payloads live under api_data and are treated as disposable. Existing
+database files are not migrated, cleaned, or used to infer schema shape here;
+initialize_allTABLE only creates the four retained tables when they are missing.
+"""
+
+import json
 import os
-
-import pathlib
-
+from pathlib import Path
 import shutil
-
-from concurrent import futures
+import sqlite3
 import threading
 import time
 
-from datetime import datetime, timezone
-
 import requests
 
-import json
 
-import math
-
-PATH = pathlib.Path(__file__).parent / "database.db"
-
-API_DATA = pathlib.Path(__file__).parent.parent / "api_data"
-
-SCORE_TOLERANCE = 1e-9
+PATH = Path(__file__).parent / "database.db"
+API_DATA = Path(__file__).parent.parent / "api_data"
 
 
 def _env_float(name, default, *, min_value=None):
@@ -63,25 +71,93 @@ OPEN_DOTA_MIN_INTERVAL_SECONDS = _env_float(
     "OPEN_DOTA_MIN_INTERVAL_SECONDS", 0.5, min_value=0.0
 )
 OPEN_DOTA_MAX_RETRIES = _env_int("OPEN_DOTA_MAX_RETRIES", 5, min_value=0)
-OPEN_DOTA_MAX_CONCURRENT_TABLES = _env_int(
-    "OPEN_DOTA_MAX_CONCURRENT_TABLES", 2, min_value=1
-)
-OPEN_DOTA_MAX_CONCURRENT_HERO_REQUESTS = _env_int(
-    "OPEN_DOTA_MAX_CONCURRENT_HERO_REQUESTS", 4, min_value=1
-)
-OPEN_DOTA_CONNECTION_POOL_SIZE = max(
-    OPEN_DOTA_MAX_CONCURRENT_TABLES * OPEN_DOTA_MAX_CONCURRENT_HERO_REQUESTS + 4,
-    8,
+OPEN_DOTA_CONNECTION_POOL_SIZE = _env_int(
+    "OPEN_DOTA_CONNECTION_POOL_SIZE", 8, min_value=1
 )
 OPEN_DOTA_USER_AGENT = os.environ.get(
     "OPEN_DOTA_USER_AGENT", "dotacoach-local-ingest/1.0"
 )
+
 _OPEN_DOTA_REQUEST_LOCK = threading.Lock()
 _OPEN_DOTA_NEXT_REQUEST_AT = 0.0
 _OPEN_DOTA_THREAD_LOCAL = threading.local()
 
 
-# Core SQLite paths used by the local data foundation.
+TABLE_SCHEMAS = (
+    """
+    CREATE TABLE IF NOT EXISTS heroes(
+        hero_id INTEGER NOT NULL,
+        name TEXT NOT NULL,
+        localized_name TEXT NOT NULL,
+        primary_attr TEXT NOT NULL,
+        attack_type TEXT NOT NULL,
+        legs INTEGER NOT NULL,
+        roles JSON,
+        base_health REAL NOT NULL,
+        base_health_regen REAL NOT NULL,
+        base_mana REAL NOT NULL,
+        base_mana_regen REAL NOT NULL,
+        base_armor REAL NOT NULL,
+        base_mr REAL NOT NULL,
+        base_attack_min REAL NOT NULL,
+        base_attack_max REAL NOT NULL,
+        base_str REAL NOT NULL,
+        base_agi REAL NOT NULL,
+        base_int REAL NOT NULL,
+        str_gain REAL NOT NULL,
+        agi_gain REAL NOT NULL,
+        int_gain REAL NOT NULL,
+        attack_range REAL NOT NULL,
+        projectile_speed REAL NOT NULL,
+        attack_rate REAL NOT NULL,
+        base_attack_time REAL NOT NULL,
+        attack_point REAL NOT NULL,
+        move_speed REAL NOT NULL,
+        turn_rate REAL,
+        cm_enabled INTEGER NOT NULL,
+        day_vision REAL NOT NULL,
+        night_vision REAL NOT NULL,
+
+        PRIMARY KEY(hero_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS hero_matchups(
+        hero_a_id INTEGER NOT NULL,
+        hero_b_id INTEGER NOT NULL,
+        games_played INTEGER NOT NULL,
+        wins_for_a INTEGER NOT NULL,
+        raw_winrate REAL,
+
+        CHECK(hero_b_id != hero_a_id),
+        CHECK(games_played >= wins_for_a),
+        CHECK(raw_winrate >= 0 AND raw_winrate <= 1),
+
+        PRIMARY KEY(hero_a_id, hero_b_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS hero_rank_stats(
+        hero_id INTEGER NOT NULL,
+        rank_bucket TEXT NOT NULL,
+        pick_count INTEGER NOT NULL,
+        win_count INTEGER NOT NULL,
+
+        PRIMARY KEY(hero_id, rank_bucket)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS hero_benchmarks(
+        hero_id INTEGER NOT NULL,
+        benchmark_key TEXT NOT NULL,
+        percentile REAL NOT NULL,
+        benchmark_value REAL NOT NULL,
+
+        CHECK(percentile >= 0 AND percentile <= 1),
+        PRIMARY KEY(hero_id, benchmark_key, percentile)
+    )
+    """,
+)
 
 
 def _heroes_cache_path():
@@ -100,89 +176,18 @@ def _hero_matchup_cache_path(hero_id):
     return _hero_matchups_dir() / f"{hero_id}.json"
 
 
-def _players_cache_dir():
-    return API_DATA / "players"
-
-
-def _player_cache_path(account_id):
-    return _players_cache_dir() / f"{account_id}.json"
-
-
-def _player_matches_cache_path(account_id):
-    return _players_cache_dir() / f"{account_id}_matches"
-
-
-def _player_hero_ranking_cashe_path(account_id):
-    return _players_cache_dir() / f"{account_id}_hero_ranking.json"
-
-
-def _player_wardmap_cashe_path(account_id, team):
-    return _players_cache_dir() / f"{account_id}_{team}_wardmap.json"
-
-
-def _hero_items_cache_dir():
-    return API_DATA / "hero_items"
-
-
-def _hero_item_popularity_cache_path(hero_id):
-    return _hero_items_cache_dir() / f"{hero_id}_item_popularity.json"
-
-
-def _hero_durations_cashe_dir():
-    return API_DATA / "hero_durations"
-
-
-def _hero_durations_cashe_path(hero_id):
-    return _hero_durations_cashe_dir() / f"{hero_id}_durations.json"
-
-
-def _hero_benchmarks_cashe_dir():
+def _hero_benchmarks_cache_dir():
     return API_DATA / "hero_benchmarks"
 
 
-def _hero_benchmarks_cashe_path(hero_id):
-    return _hero_benchmarks_cashe_dir() / f"{hero_id}_benchmarks.json"
+def _hero_benchmarks_cache_path(hero_id):
+    return _hero_benchmarks_cache_dir() / f"{hero_id}_benchmarks.json"
 
 
-def _matches_cashe_dir():
-    return API_DATA / "matches"
-
-
-def _matches_cashe_path(match_id):
-    if match_id is None:
-        return _matches_cashe_dir() / "latest.json"
-    return _matches_cashe_dir() / f"{match_id}.json"
-
-
-def _matches_first_match_id(matches):
-    if not isinstance(matches, list) or not matches:
-        return None
-
-    first_match = matches[0]
-
-    if not isinstance(first_match, dict):
-        return None
-
-    return first_match.get("match_id")
-
-
-def _matches_cashe_path_for_matches(matches):
-    first_match_id = _matches_first_match_id(matches)
-
-    if first_match_id is None:
-        return None
-
-    return _matches_cashe_path(first_match_id)
-
-
-def _clear_directory_contents(path, *, keep_names=()):
+def _clear_directory_contents(path):
     path.mkdir(parents=True, exist_ok=True)
-    keep_names = set(keep_names)
 
     for child in path.iterdir():
-        if child.name in keep_names:
-            continue
-
         if child.is_dir() and not child.is_symlink():
             shutil.rmtree(child)
         else:
@@ -191,149 +196,28 @@ def _clear_directory_contents(path, *, keep_names=()):
     return 1
 
 
-def clear_api_data_trash():
-    """Clear cached OpenDota API payloads that can be safely regenerated.
-
-    Keeps:
-        - ``api_data/matches/latest.json``
-
-    Removes:
-        - all files under hero benchmark, duration, item, matchup, and player
-          cache directories
-        - ``api_data/heroes.json``
-        - ``api_data/hero_stats.json``
-        - archived match pages under ``api_data/matches``
-
-    Returns:
-        ``1`` on success. Otherwise prints the error and returns ``0``.
-    """
-
+def _read_json(path, label):
     try:
-        for path in (
-            _hero_benchmarks_cashe_dir(),
-            _hero_durations_cashe_dir(),
-            _hero_items_cache_dir(),
-            _hero_matchups_dir(),
-            _players_cache_dir(),
-        ):
-            _clear_directory_contents(path)
-
-        for path in (_hero_stats_cache_path(), _heroes_cache_path()):
-            if path.exists():
-                path.unlink()
-
-        _clear_directory_contents(_matches_cashe_dir(), keep_names=("latest.json",))
-        return 1
-    except OSError as e:
-        print(f"clear_api_data_trash: {e}")
-        return 0
-
-
-def _matches_cashe_paths_for_ingest():
-    matches_dir = _matches_cashe_dir()
-
-    if not matches_dir.exists():
-        return []
-
-    paths = []
-    latest_path = _matches_cashe_path(None)
-
-    if latest_path.exists():
-        paths.append(latest_path)
-
-    numeric_paths = []
-
-    for path in matches_dir.glob("*.json"):
-        if path.name == "latest.json":
-            continue
-
-        try:
-            match_id = int(path.stem)
-        except ValueError:
-            continue
-
-        numeric_paths.append((match_id, path))
-
-    paths.extend(
-        path
-        for _, path in sorted(numeric_paths, key=lambda item: item[0], reverse=True)
-    )
-
-    return paths
-
-
-def _archive_latest_matches_cache(new_matches):
-    latest_path = _matches_cashe_path(None)
-
-    if not latest_path.exists():
-        return 1
-
-    with open(latest_path, "r", encoding="utf-8") as f:
-        cached_matches = json.load(f)
-
-    if _matches_first_match_id(cached_matches) == _matches_first_match_id(new_matches):
-        return 1
-
-    archived_path = _matches_cashe_path_for_matches(cached_matches)
-
-    if archived_path is None or archived_path == latest_path:
-        return 1
-
-    if archived_path.exists():
-        return 1
-
-    latest_path.rename(archived_path)
-    return 1
-
-
-def _write_matches_cache(less_than_match_id, matches):
-    if not matches:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError) as e:
+        print(f"{label}: {e}")
         return None
 
-    if less_than_match_id is None:
-        if not _archive_latest_matches_cache(matches):
-            return None
 
-        cache_path = _matches_cashe_path(None)
-    else:
-        cache_path = _matches_cashe_path_for_matches(matches)
-
-        if cache_path is None:
-            return None
-
-    with open(cache_path, "w", encoding="utf-8") as f:
-        json.dump(matches, f)
-
-    return cache_path
-
-
-def _get_and_cache_matches(less_than_match_id):
-    _matches_cashe_dir().mkdir(parents=True, exist_ok=True)
-
-    params = {}
-
-    if less_than_match_id is not None:
-        params["less_than_match_id"] = less_than_match_id
+def _fetch_json_to_cache(url, cache_path, *, params=None, timeout=30):
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
 
     try:
-        res = _opendota_get(
-            "https://api.opendota.com/api/publicMatches",
-            params=params,
-            timeout=20,
-        )
+        res = _opendota_get(url, params=params, timeout=timeout)
 
-        res.raise_for_status()
-        matches = res.json()
-        cache_path = _write_matches_cache(less_than_match_id, matches)
+        with open(cache_path, "w", encoding="utf-8") as f:
+            json.dump(res.json(), f)
 
-        if matches and cache_path is None:
-            print("get_matches: No match_id found in fetched matches.")
-            return (0, None, None)
-
-        return (1, matches, cache_path)
+        return 1
     except (OSError, ValueError, requests.RequestException) as e:
         print(e)
-        return (0, None, None)
+        return 0
 
 
 def _wait_for_open_dota_request_slot():
@@ -405,7 +289,8 @@ def _opendota_get(url, *, params=None, timeout=30):
             return res
         except requests.RequestException as e:
             last_error = e
-            status_code = getattr(getattr(e, "response", None), "status_code", None)
+            response = getattr(e, "response", None)
+            status_code = getattr(response, "status_code", None)
 
             if attempt == OPEN_DOTA_MAX_RETRIES or status_code not in (
                 None,
@@ -417,479 +302,178 @@ def _opendota_get(url, *, params=None, timeout=30):
             ):
                 raise
 
-            time.sleep(_opendota_retry_delay(getattr(e, "response", None), attempt))
+            time.sleep(_opendota_retry_delay(response, attempt))
 
     raise last_error
 
 
-def initialize_allTABLE(cur):
-    """Create core SQLite tables if they do not exist.
-
-    Args:
-        cur: SQLite cursor used to inspect existing tables and create
-            any missing core tables.
-
-    Tables managed:
-        - heroes
-        - dataset_runs
-        - hero_matchups
-        - players
-        - player_matches
-        - hero_rank_stats
-        - hero_item_popularity
-        - hero_durations
-        - hero_benchmarks
-        - matches
-        - match_lineups
-        - hero_ranking
-        - wardmap
-
-    This function is idempotent at the table level: it checks existing table
-    names and only executes CREATE TABLE for missing ones.
-    """
-
-    # Check which core tables already exist before creating missing ones.
-
-    cur.execute("""
-                SELECT name 
-                FROM sqlite_master
-                WHERE type='table' AND name IN (
-                    'heroes',
-                    'dataset_runs',
-                    'players',
-                    'player_matches',
-                    'hero_rank_stats',
-                    'hero_item_popularity',
-                    'hero_durations',
-                    'hero_benchmarks',
-                    'matches',
-                    'match_lineups',
-                    'hero_ranking',
-                    'wardmap',
-                    'hero_matchups'
-                )
-                """)
-
-    existing_table_names = {t[0] for t in cur.fetchall()}
-
-    if "heroes" not in existing_table_names:
-        cur.execute("""CREATE TABLE heroes(
-            hero_id INTEGER NOT NULL,
-            name TEXT NOT NULL,
-            localized_name TEXT NOT NULL,
-            primary_attr TEXT NOT NULL,
-            attack_type TEXT NOT NULL,
-            legs INTEGER NOT NULL,
-            roles JSON,
-            base_health REAL NOT NULL,
-            base_health_regen REAL NOT NULL,
-            base_mana REAL NOT NULL,
-            base_mana_regen REAL NOT NULL,
-            base_armor REAL NOT NULL,
-            base_mr REAL NOT NULL,
-            base_attack_min REAL NOT NULL,
-            base_attack_max REAL NOT NULL,
-            base_str REAL NOT NULL,
-            base_agi REAL NOT NULL,
-            base_int REAL NOT NULL,
-            str_gain REAL NOT NULL,
-            agi_gain REAL NOT NULL,
-            int_gain REAL NOT NULL,
-            attack_range REAL NOT NULL,
-            projectile_speed REAL NOT NULL,
-            attack_rate REAL NOT NULL,
-            base_attack_time REAL NOT NULL,
-            attack_point REAL NOT NULL,
-            move_speed REAL NOT NULL,
-            turn_rate REAL,
-            cm_enabled INTEGER NOT NULL,
-            day_vision REAL NOT NULL,
-            night_vision REAL NOT NULL,
-            
-            PRIMARY KEY(hero_id)
-            )""")
-
-    if "dataset_runs" not in existing_table_names:
-        cur.execute("""CREATE TABLE dataset_runs(
-            run_id INTEGER,
-            source TEXT NOT NULL,
-            started_at TEXT NOT NULL,
-            finished_at TEXT,
-            status TEXT NOT NULL CHECK(status IN ('running', 'success', 'failed')),
-            notes TEXT DEFAULT '',
-            
-            
-            
-            PRIMARY KEY(run_id)
-            )""")
-
-    if "players" not in existing_table_names:
-        cur.execute("""CREATE TABLE players(
-            account_id INTEGER NOT NULL,
-            steamid INTEGER,
-            personaname TEXT,
-            name TEXT,
-            avatar TEXT,
-            avatarfull TEXT,
-            profileurl TEXT,
-            rank_tier INTEGER,
-            leaderboard_rank INTEGER,
-            computed_mmr REAL,
-
-            PRIMARY KEY(account_id)
-            )""")
-
-    if "player_matches" not in existing_table_names:
-        cur.execute("""CREATE TABLE player_matches(
-            account_id INTEGER NOT NULL,
-            match_id INTEGER NOT NULL,
-            player_slot INTEGER NOT NULL,
-            radiant_win INTEGER NOT NULL,
-            game_mode INTEGER,
-            lobby_type INTEGER,
-            duration INTEGER NOT NULL,
-            hero_id INTEGER NOT NULL,
-            start_time INTEGER NOT NULL,
-            version INTEGER,
-            kills INTEGER NOT NULL,
-            deaths INTEGER NOT NULL,
-            assists INTEGER NOT NULL,
-            average_rank INTEGER,
-            leaver_status INTEGER,
-            party_size INTEGER,
-            hero_variant INTEGER,
-
-            PRIMARY KEY(account_id, match_id)
-            )""")
-
-    if "hero_rank_stats" not in existing_table_names:
-        cur.execute("""CREATE TABLE hero_rank_stats(
-            hero_id INTEGER NOT NULL,
-            rank_bucket TEXT NOT NULL,
-            pick_count INTEGER NOT NULL,
-            win_count INTEGER NOT NULL,
-
-            PRIMARY KEY(hero_id, rank_bucket)
-            )""")
-
-    if "hero_item_popularity" not in existing_table_names:
-        cur.execute("""CREATE TABLE hero_item_popularity(
-            hero_id INTEGER NOT NULL,
-            game_stage TEXT NOT NULL,
-            item_key TEXT NOT NULL,
-            item_count INTEGER NOT NULL,
-
-            PRIMARY KEY(hero_id, game_stage, item_key)
-            )""")
-
-    if "hero_durations" not in existing_table_names:
-        cur.execute("""CREATE TABLE hero_durations(
-            hero_id INTEGER NOT NULL,
-            duration_bin INTEGER NOT NULL,
-            games_played INTEGER NOT NULL,
-            wins INTEGER NOT NULL,
-
-            PRIMARY KEY(hero_id, duration_bin)
-            )""")
-
-    if "hero_benchmarks" not in existing_table_names:
-        cur.execute("""CREATE TABLE hero_benchmarks(
-            hero_id INTEGER NOT NULL,
-            benchmark_key TEXT NOT NULL,
-            percentile REAL NOT NULL,
-            benchmark_value REAL NOT NULL,
-
-            CHECK(percentile >= 0 AND percentile <= 1),
-            PRIMARY KEY(hero_id, benchmark_key, percentile)
-            )""")
-
-    if "matches" not in existing_table_names:
-        cur.execute("""CREATE TABLE matches(
-            match_id INTEGER NOT NULL,
-            match_seq_num INTEGER,
-            radiant_win INTEGER NOT NULL,
-            start_time INTEGER NOT NULL,
-            duration INTEGER NOT NULL,
-            lobby_type INTEGER,
-            game_mode INTEGER,
-            avg_rank_tier INTEGER,
-            num_rank_tier INTEGER,
-            cluster INTEGER,
-
-            PRIMARY KEY(match_id)
-            )""")
-
-    if "match_lineups" not in existing_table_names:
-        cur.execute("""CREATE TABLE match_lineups(
-            match_id INTEGER NOT NULL,
-            side TEXT NOT NULL CHECK(side IN ('radiant', 'dire')),
-            slot_index INTEGER NOT NULL,
-            hero_id INTEGER NOT NULL,
-
-            PRIMARY KEY(match_id, side, slot_index)
-            )""")
-
-    if "hero_ranking" not in existing_table_names:
-        cur.execute("""CREATE TABLE hero_ranking(
-            account_id INTEGER NOT NULL,
-            hero_id INTEGER NOT NULL,
-            score REAL,
-            percent_rank REAL,
-
-            PRIMARY KEY(account_id, hero_id)
-            )""")
-
-    if "wardmap" not in existing_table_names:
-        cur.execute("""CREATE TABLE wardmap(
-            account_id INTEGER NOT NULL,
-            ward_type TEXT NOT NULL,
-            is_radiant INTEGER NOT NULL,
-            x INTEGER NOT NULL,
-            y INTEGER NOT NULL,
-            count INTEGER NOT NULL,
-
-            PRIMARY KEY(account_id, ward_type, is_radiant, x, y)
-            )""")
-
-    if "hero_matchups" not in existing_table_names:
-        cur.execute("""CREATE TABLE hero_matchups(
-            hero_a_id INTEGER NOT NULL,
-            hero_b_id INTEGER NOT NULL,
-            games_played INTEGER NOT NULL,
-            wins_for_a INTEGER NOT NULL,
-            raw_winrate REAL,
-            
-            CHECK(hero_b_id!=hero_a_id),
-            CHECK(games_played>=wins_for_a),
-            CHECK(raw_winrate>=0 AND raw_winrate<=1),
-            
-            PRIMARY KEY(hero_a_id, hero_b_id)
-            
-            )""")
-
-    return 1
-
-
-# TABLE: dataset_runs
-
-
-def start_new_lifecycle(source, notes, cur):
-    """Insert a new dataset run row in the running state.
-
-    Args:
-        source: Data source label (for example, "opendota").
-        notes: Free-text notes attached to the run row.
-        cur: sqlite3 cursor within the active ingestion transaction.
-
-    Returns:
-        The run_id that was inserted.
-    """
-
-    cur.execute(
-        """
-                INSERT INTO dataset_runs (source, started_at, notes, status) 
-                VALUES (?, ?, ?, ?)
-                
-                """,
-        (source, datetime.now(timezone.utc), notes, "running"),
-    )
-
-    return cur.lastrowid
-
-
-def get_current_run_id(cur):
-    """Return the latest run identifier stored in ``dataset_runs``.
-
-    Args:
-        cur: SQLite cursor for the current database connection.
-
-    Returns:
-        The maximum ``run_id`` already stored in ``dataset_runs``.
-        Returns ``0`` when the table has no rows yet.
-    """
-    cur.execute("""
-                SELECT MAX(run_id) FROM dataset_runs
-                
-                """)
-
-    row = cur.fetchone()
-
-    if row is None or row[0] is None:
-        return 0
-    else:
-        return row[0]
-
-
-def get_status(cur):
-    """Return the status of the latest dataset run.
-
-    Args:
-        cur: SQLite cursor for the current database connection.
-
-    Returns:
-        The status string for the latest run, or ``None`` when no runs exist.
-    """
-    cur.execute("""
-                SELECT status FROM dataset_runs
-                WHERE run_id = (
-                    SELECT MAX(run_id)
-                    FROM dataset_runs
-                )
-                
-                """)
-
-    row = cur.fetchone()
-
-    if row is None:
+def _load_cached_heroes():
+    if not _heroes_cache_path().exists() and not get_heroes():
+        print("load_cached_heroes: Fail to get heroes.")
         return None
-    else:
-        return row[0]
+
+    heroes = _read_json(_heroes_cache_path(), "load_cached_heroes")
+
+    if not isinstance(heroes, list):
+        print("load_cached_heroes: Unexpected heroes payload.")
+        return None
+
+    return heroes
 
 
-def check_lifecycle_ok(cur):
-    """Return whether the latest lifecycle has not failed."""
+def _get_all_per_hero(cache_path_for, fetch_one, label):
+    heroes = _load_cached_heroes()
 
-    return get_status(cur) != "failed"
+    if heroes is None:
+        return 0
 
+    for hero in heroes:
+        hero_id = hero.get("id")
 
-def current_life_success(cur):
-    """Mark the latest dataset run as successful.
+        if hero_id is None:
+            print(f"{label}: Missing hero id in heroes cache.")
+            return 0
 
-    Args:
-        cur: SQLite cursor for the current database connection.
-    """
-    # Set status.
-    cur.execute("""
-                UPDATE dataset_runs
-                SET status = 'success'
-                WHERE run_id = (
-                    SELECT MAX(run_id)
-                    FROM dataset_runs
-                ) 
-                
-                """)
+        if cache_path_for(hero_id).exists():
+            continue
 
-    # Set finish time.
-    cur.execute("""
-                UPDATE dataset_runs
-                SET finished_at = datetime('now')
-                WHERE run_id = (
-                    SELECT MAX(run_id)
-                    FROM dataset_runs
-                )
-                """)
+        if not fetch_one(hero_id):
+            print(f"{label}: Fail to get data for hero_id={hero_id}.")
+            return 0
 
     return 1
 
 
-def current_life_failed(cur):
-    """Mark the latest dataset run as failed.
+def initialize_allTABLE(cur):
+    """Create the retained SQLite tables if they do not already exist.
 
     Args:
-        cur: SQLite cursor for the current database connection.
+        cur: SQLite cursor for the target database connection.
+
+    Tables created:
+        heroes, hero_matchups, hero_rank_stats, hero_benchmarks.
+
+    Returns:
+        1 after all CREATE TABLE IF NOT EXISTS statements have been executed.
+
+    Notes:
+        This function does not drop old tables, migrate an existing database, or
+        create lifecycle/checker tables such as dataset_runs.
     """
 
-    cur.execute("""
-                UPDATE dataset_runs
-                SET status = 'failed'
-                WHERE run_id = (
-                    SELECT MAX(run_id)
-                    FROM dataset_runs
-                )
-                
-                """)
-
-    cur.execute("""
-                UPDATE dataset_runs
-                SET finished_at = datetime('now')
-                WHERE run_id = (
-                    SELECT MAX(run_id)
-                    FROM dataset_runs
-                )
-                """)
+    for schema in TABLE_SCHEMAS:
+        cur.execute(schema)
 
     return 1
+
+
+def clear_api_data_trash():
+    """Remove disposable cache files used by this module.
+
+    Clears:
+        - api_data/heroes.json
+        - api_data/hero_stats.json
+        - all files under api_data/matchups
+        - all files under api_data/hero_benchmarks
+
+    Returns:
+        1 on success, or 0 if a filesystem error is raised.
+    """
+
+    try:
+        _clear_directory_contents(_hero_matchups_dir())
+        _clear_directory_contents(_hero_benchmarks_cache_dir())
+
+        for path in (_heroes_cache_path(), _hero_stats_cache_path()):
+            if path.exists():
+                path.unlink()
+
+        return 1
+    except OSError as e:
+        print(f"clear_api_data_trash: {e}")
+        return 0
 
 
 # TABLE: heroes
 
 
 def get_heroes():
-    """Fetch the OpenDota hero list and cache it locally.
+    """Fetch and cache the OpenDota hero list.
+
+    Writes:
+        api_data/heroes.json
 
     Returns:
-        ``1`` on success. Otherwise returns ``0``.
+        1 when the payload is fetched and written, otherwise 0.
     """
 
-    API_DATA.mkdir(exist_ok=True)
-
-    # Get hero data.
-    try:
-        res = _opendota_get("https://api.opendota.com/api/heroes", timeout=20)
-        res.raise_for_status()
-        with open(_heroes_cache_path(), "w", encoding="utf-8") as f:
-            json.dump(res.json(), f)
-            return 1
-    except requests.RequestException as e:
-        print(e)
-        return 0
+    return _fetch_json_to_cache(
+        "https://api.opendota.com/api/heroes",
+        _heroes_cache_path(),
+        timeout=20,
+    )
 
 
 def get_heroStats():
-    API_DATA.mkdir(exist_ok=True)
-    try:
-        res = _opendota_get("https://api.opendota.com/api/heroStats", timeout=20)
-        res.raise_for_status()
-        with open(_hero_stats_cache_path(), "w", encoding="utf-8") as f:
-            json.dump(res.json(), f)
-            return 1
-    except requests.RequestException as e:
-        print(e)
-        return 0
+    """Fetch and cache the OpenDota heroStats payload.
+
+    The payload provides hero attributes used by heroes and rank bucket counts
+    used by hero_rank_stats.
+
+    Writes:
+        api_data/hero_stats.json
+
+    Returns:
+        1 when the payload is fetched and written, otherwise 0.
+    """
+
+    return _fetch_json_to_cache(
+        "https://api.opendota.com/api/heroStats",
+        _hero_stats_cache_path(),
+        timeout=20,
+    )
 
 
 def ingest_heroes(cur):
-    """Refresh cached hero data and upsert rows into ``heroes``.
+    """Upsert hero identity and attribute rows into heroes.
 
     Args:
-        cur: SQLite cursor within the active ingestion transaction.
+        cur: SQLite cursor inside the caller's transaction.
+
+    Reads:
+        api_data/heroes.json and api_data/hero_stats.json. Missing cache files
+        are fetched automatically.
 
     Returns:
-        ``0`` when hero fetching fails or the run is no longer active.
-        Returns ``1`` after writing hero rows successfully.
+        1 after every hero row is written, otherwise 0.
     """
 
-    API_DATA.mkdir(exist_ok=True)
-    heroesPath = _heroes_cache_path()
-    heroStatPath = _hero_stats_cache_path()
+    heroes = _load_cached_heroes()
 
-    if not heroesPath.exists():
-        if get_heroes() == 0:
-            print("ingest_heroes: Fail to get_heroes.")
-            current_life_failed(cur)
-            return 0
-
-    if not heroStatPath.exists():
-        if get_heroStats() == 0:
-            print("ingest_hero: Fail to get_heroStats.")
-            current_life_failed(cur)
-            return 0
-
-    if get_status(cur) != "running":
+    if heroes is None:
         return 0
 
-    with open(heroesPath, "r", encoding="utf-8") as f:
-        Heroes = json.load(f)
+    if not _hero_stats_cache_path().exists() and not get_heroStats():
+        print("ingest_heroes: Fail to get heroStats.")
+        return 0
 
-    with open(heroStatPath, "r", encoding="utf-8") as f:
-        HeroStat = json.load(f)
+    hero_stats = _read_json(_hero_stats_cache_path(), "ingest_heroes")
 
-    for hero, heroStat in zip(Heroes, HeroStat):
-        cur.execute(
-            """
-                    INSERT OR REPLACE INTO heroes
-                    
-                    (hero_id, name, localized_name, primary_attr,
+    if not isinstance(hero_stats, list):
+        print("ingest_heroes: Unexpected heroStats payload.")
+        return 0
+
+    stats_by_id = {hero_stat["id"]: hero_stat for hero_stat in hero_stats}
+
+    try:
+        for hero in heroes:
+            hero_stat = stats_by_id[hero["id"]]
+
+            cur.execute(
+                """
+                INSERT OR REPLACE INTO heroes
+                (
+                    hero_id, name, localized_name, primary_attr,
                     attack_type, legs, roles, base_health, base_health_regen,
                     base_mana, base_mana_regen, base_armor,
                     base_mr, base_attack_min, base_attack_max,
@@ -897,46 +481,50 @@ def ingest_heroes(cur):
                     int_gain, attack_range, projectile_speed,
                     attack_rate, base_attack_time, attack_point,
                     move_speed, turn_rate, cm_enabled,
-                    day_vision, night_vision)
-                    
-                    VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                    day_vision, night_vision
+                )
+                VALUES(
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?)
-                    """,
-            (
-                hero["id"],
-                hero["name"],
-                hero["localized_name"],
-                hero["primary_attr"],
-                hero["attack_type"],
-                hero["legs"],
-                json.dumps(hero["roles"]),
-                heroStat["base_health"],
-                heroStat["base_health_regen"],
-                heroStat["base_mana"],
-                heroStat["base_mana_regen"],
-                heroStat["base_armor"],
-                heroStat["base_mr"],
-                heroStat["base_attack_min"],
-                heroStat["base_attack_max"],
-                heroStat["base_str"],
-                heroStat["base_agi"],
-                heroStat["base_int"],
-                heroStat["str_gain"],
-                heroStat["agi_gain"],
-                heroStat["int_gain"],
-                heroStat["attack_range"],
-                heroStat["projectile_speed"],
-                heroStat["attack_rate"],
-                heroStat["base_attack_time"],
-                heroStat["attack_point"],
-                heroStat["move_speed"],
-                heroStat["turn_rate"],
-                heroStat["cm_enabled"],
-                heroStat["day_vision"],
-                heroStat["night_vision"],
-            ),
-        )
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                )
+                """,
+                (
+                    hero["id"],
+                    hero["name"],
+                    hero["localized_name"],
+                    hero["primary_attr"],
+                    hero["attack_type"],
+                    hero["legs"],
+                    json.dumps(hero["roles"]),
+                    hero_stat["base_health"],
+                    hero_stat["base_health_regen"],
+                    hero_stat["base_mana"],
+                    hero_stat["base_mana_regen"],
+                    hero_stat["base_armor"],
+                    hero_stat["base_mr"],
+                    hero_stat["base_attack_min"],
+                    hero_stat["base_attack_max"],
+                    hero_stat["base_str"],
+                    hero_stat["base_agi"],
+                    hero_stat["base_int"],
+                    hero_stat["str_gain"],
+                    hero_stat["agi_gain"],
+                    hero_stat["int_gain"],
+                    hero_stat["attack_range"],
+                    hero_stat["projectile_speed"],
+                    hero_stat["attack_rate"],
+                    hero_stat["base_attack_time"],
+                    hero_stat["attack_point"],
+                    hero_stat["move_speed"],
+                    hero_stat.get("turn_rate"),
+                    hero_stat["cm_enabled"],
+                    hero_stat["day_vision"],
+                    hero_stat["night_vision"],
+                ),
+            )
+    except (KeyError, TypeError) as e:
+        print(f"ingest_heroes: Unexpected hero payload: {e}")
+        return 0
 
     return 1
 
@@ -945,1441 +533,407 @@ def ingest_heroes(cur):
 
 
 def get_hero_matchups(hero_id):
-    """Fetch one hero's matchup payload and cache it to disk.
+    """Fetch and cache matchup data for one hero.
 
     Args:
-        hero_id: Subject hero ID.
+        hero_id: OpenDota hero id for the subject hero.
+
+    Writes:
+        api_data/matchups/{hero_id}.json
 
     Returns:
-        ``1`` on success. Otherwise returns ``0``.
+        1 when the payload is fetched and written, otherwise 0.
     """
 
-    path = _hero_matchups_dir()
-    path.mkdir(parents=True, exist_ok=True)
-
-    try:
-        res = _opendota_get(
-            f"https://api.opendota.com/api/heroes/{hero_id}/matchups", timeout=30
-        )
-        res.raise_for_status()
-
-        with open(_hero_matchup_cache_path(hero_id), "w", encoding="utf-8") as f:
-            json.dump(res.json(), f)
-        return 1
-    except requests.RequestException as e:
-        print(e)
-        return 0
+    return _fetch_json_to_cache(
+        f"https://api.opendota.com/api/heroes/{hero_id}/matchups",
+        _hero_matchup_cache_path(hero_id),
+        timeout=30,
+    )
 
 
 def get_all_hero_matchups():
-    """Fetch matchup payloads for every hero in the cached hero list.
+    """Fetch matchup cache files for every hero in heroes.json.
+
+    Missing heroes.json is fetched automatically. Existing matchup cache files
+    are reused.
 
     Returns:
-        ``1`` when every hero matchup payload is fetched successfully.
-        Otherwise returns ``0``.
+        1 when every hero has a matchup cache file, otherwise 0.
     """
 
-    heroes_path = _heroes_cache_path()
-
-    if not heroes_path.exists():
-        if not get_heroes():
-            print("get_all_hero_matchups: Fail to get heroes.")
-            return 0
-
-    with open(heroes_path, "r", encoding="utf-8") as f:
-        heroes = json.load(f)
-
-    for hero in heroes:
-        hero_id = hero["id"]
-
-        if _hero_matchup_cache_path(hero_id).exists():
-            continue
-
-        if not get_hero_matchups(hero_id):
-            print(f"get_all_hero_matchups: Fail to get matchups for hero_id={hero_id}.")
-            return 0
-
-    return 1
+    return _get_all_per_hero(
+        _hero_matchup_cache_path,
+        get_hero_matchups,
+        "get_all_hero_matchups",
+    )
 
 
 def ingest_hero_matchups(hero_a_id, cur):
-    """Load one hero's cached matchup file and write rows into SQLite.
+    """Upsert matchup rows for one subject hero into hero_matchups.
 
     Args:
-        hero_a_id: Subject hero ID whose matchup rows are ingested.
-        cur: sqlite3 cursor within the active ingestion transaction.
+        hero_a_id: Subject hero id.
+        cur: SQLite cursor inside the caller's transaction.
+
+    Reads:
+        api_data/matchups/{hero_a_id}.json. The file is fetched automatically
+        when missing.
+
+    Writes:
+        One row per opponent hero, including games_played, wins_for_a, and
+        raw_winrate.
 
     Returns:
-        Number of matchup rows written for this hero.
-        Returns 0 when matchup data cannot be fetched.
+        1 after all matchup rows are written, otherwise 0.
     """
 
     path = _hero_matchup_cache_path(hero_a_id)
 
-    if not path.exists():
-        print(f"ingest_hero_matchups: Missing cached matchups for hero_id={hero_a_id}.")
-        current_life_failed(cur)
-        return 0
-    with open(path, "r", encoding="utf-8") as f:
-        hero_matchups = json.load(f)
-
-    if hero_matchups == None:
-        print("ingest_hero_matchups: Fail to get hero_matchups.")
-        current_life_failed(cur)
+    if not path.exists() and not get_hero_matchups(hero_a_id):
+        print(f"ingest_hero_matchups: Fail to get matchups for hero_id={hero_a_id}.")
         return 0
 
-    count_change = 0
+    hero_matchups = _read_json(path, "ingest_hero_matchups")
 
-    for matchup in hero_matchups:
+    if not isinstance(hero_matchups, list):
+        print("ingest_hero_matchups: Unexpected matchup payload.")
+        return 0
 
-        cur.execute(
-            """
-                    INSERT OR REPLACE INTO hero_matchups
-                    (
-                        hero_a_id, hero_b_id, games_played,
-                        wins_for_a, raw_winrate
-                    )
-                    VALUES(?, ?, ?, ?, ?)
-                    """,
-            (
-                hero_a_id,
-                matchup["hero_id"],
-                matchup["games_played"],
-                matchup["wins"],
+    try:
+        for matchup in hero_matchups:
+            games_played = matchup["games_played"]
+            wins_for_a = matchup["wins"]
+            raw_winrate = None if games_played == 0 else wins_for_a / games_played
+
+            cur.execute(
+                """
+                INSERT OR REPLACE INTO hero_matchups
                 (
-                    None
-                    if matchup["games_played"] == 0
-                    else (matchup["wins"] / matchup["games_played"])
+                    hero_a_id, hero_b_id, games_played,
+                    wins_for_a, raw_winrate
+                )
+                VALUES(?, ?, ?, ?, ?)
+                """,
+                (
+                    hero_a_id,
+                    matchup["hero_id"],
+                    games_played,
+                    wins_for_a,
+                    raw_winrate,
                 ),
-            ),
-        )
-        count_change += 1
+            )
+    except (KeyError, TypeError) as e:
+        print(f"ingest_hero_matchups: Unexpected matchup row: {e}")
+        return 0
 
-    return count_change
+    return 1
 
 
 def ingest_all_hero_matchups(cur):
-    """Ingest matchup rows for every cached hero while the run is active.
+    """Fetch and ingest matchup rows for every hero.
 
     Args:
-        cur: SQLite cursor within the active ingestion transaction.
-    """
+        cur: SQLite cursor inside the caller's transaction.
 
-    if get_status(cur) != "running":
-        return 0
+    Returns:
+        1 when all hero matchup files are available and ingested, otherwise 0.
+    """
 
     if not get_all_hero_matchups():
         print("ingest_all_hero_matchups: Fail to get all hero matchups.")
-        current_life_failed(cur)
         return 0
 
-    with open(_heroes_cache_path(), "r", encoding="utf-8") as f:
-        Heroes = json.load(f)
+    heroes = _load_cached_heroes()
 
-    for hero in Heroes:
-        if get_status(cur) != "running":
+    if heroes is None:
+        return 0
+
+    for hero in heroes:
+        hero_id = hero.get("id")
+
+        if hero_id is None:
+            print("ingest_all_hero_matchups: Missing hero id in heroes cache.")
             return 0
 
-        if not ingest_hero_matchups(hero["id"], cur):
+        if not ingest_hero_matchups(hero_id, cur):
             print(
-                f"ingest_all_hero_matchups: Fail to ingest matchups for hero_id={hero['id']}."
+                f"ingest_all_hero_matchups: Fail to ingest matchups for hero_id={hero_id}."
             )
             return 0
 
     return 1
 
 
-# TABLE: players
-
-
-def get_player(account_id):
-    path = _players_cache_dir()
-    path.mkdir(parents=True, exist_ok=True)
-
-    try:
-        res = _opendota_get(
-            f"https://api.opendota.com/api/players/{account_id}", timeout=30
-        )
-
-        res.raise_for_status()
-
-        with open(_player_cache_path(account_id), "w", encoding="utf-8") as f:
-            json.dump(res.json(), f)
-        return 1
-    except requests.RequestException as e:
-        print(e)
-        return 0
-
-
-def ingest_player(cur, account_id):
-    path = _player_cache_path(account_id)
-
-    if not path.exists():
-        if not get_player(account_id):
-            print("ingest_player: Fail to get player.")
-            return 0
-    with open(path, encoding="utf-8") as f:
-        player = json.load(f)
-
-    if player == None:
-        print("ingest_player: Fail to get player.")
-        return 0
-
-    profile = player["profile"]
-
-    cur.execute(
-        """
-        INSERT OR REPLACE INTO players
-        (
-            account_id, steamid, personaname, name,
-            avatar, avatarfull, profileurl, rank_tier,
-            leaderboard_rank, computed_mmr
-        )
-        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (
-            profile["account_id"],
-            profile["steamid"],
-            profile["personaname"],
-            profile["name"],
-            profile["avatar"],
-            profile["avatarfull"],
-            profile["profileurl"],
-            player["rank_tier"],
-            player["leaderboard_rank"],
-            player["computed_mmr"],
-        ),
-    )
-
-    return 1
-
-
-# TABLE player_matches
-
-
-def get_player_matches(account_id):
-    path = _players_cache_dir()
-    path.mkdir(parents=True, exist_ok=True)
-
-    try:
-        res = _opendota_get(
-            f"https://api.opendota.com/api/players/{account_id}/matches",
-            params={
-                "limit": 50,
-                "game_mode": 22,
-                "lobby_type": 7,
-            },
-            timeout=30,
-        )
-
-        res.raise_for_status()
-
-        with open(_player_matches_cache_path(account_id), "w", encoding="utf-8") as f:
-            json.dump(res.json(), f)
-        return 1
-    except requests.RequestException as e:
-        print(e)
-        return 0
-
-
-def ingest_player_matches(cur, account_id):
-    path = _player_matches_cache_path(account_id)
-
-    if not path.exists():
-        if not get_player_matches(account_id):
-            print("ingest_player_matches: Fail to get player matches.")
-            return 0
-
-    with open(path, "r", encoding="utf-8") as f:
-        player_matches = json.load(f)
-
-    if player_matches == None:
-        print("ingest_player_matches: Fail to get player matches.")
-        return 0
-
-    for player_match in player_matches:
-        cur.execute(
-            """
-            INSERT OR REPLACE INTO player_matches
-            (
-                account_id, match_id, player_slot, radiant_win,
-                game_mode, lobby_type, duration, hero_id,
-                start_time, version, kills, deaths,
-                assists, average_rank, leaver_status, party_size,
-                hero_variant
-            )
-            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                account_id,
-                player_match["match_id"],
-                player_match["player_slot"],
-                player_match["radiant_win"],
-                player_match["game_mode"],
-                player_match["lobby_type"],
-                player_match["duration"],
-                player_match["hero_id"],
-                player_match["start_time"],
-                player_match["version"],
-                player_match["kills"],
-                player_match["deaths"],
-                player_match["assists"],
-                player_match["average_rank"],
-                player_match["leaver_status"],
-                player_match["party_size"],
-                player_match["hero_variant"],
-            ),
-        )
-
-    return 1
-
-
-# TABLE hero_rank_stats
+# TABLE: hero_rank_stats
 
 
 def ingest_all_hero_rank_stats(cur):
-    hero_stats = _hero_stats_cache_path()
+    """Upsert rank bucket pick/win counts into hero_rank_stats.
 
-    if not hero_stats.exists():
-        if not get_heroStats():
-            print("ingest_all_hero_rank_stats: Fail to get heroStats.")
-            current_life_failed(cur)
-            return 0
-    with open(hero_stats, encoding="utf-8") as f:
-        stats = json.load(f)
+    Args:
+        cur: SQLite cursor inside the caller's transaction.
 
-    if stats == None:
-        print("ingest_all_hero_rank_stats: Fail to ingest hero rank stats.")
-        current_life_failed(cur)
+    Reads:
+        api_data/hero_stats.json. The file is fetched automatically when
+        missing.
+
+    Writes:
+        Eight rank buckets per hero, using OpenDota keys 1_pick through 8_pick
+        and 1_win through 8_win.
+
+    Returns:
+        1 after all rank bucket rows are written, otherwise 0.
+    """
+
+    if not _hero_stats_cache_path().exists() and not get_heroStats():
+        print("ingest_all_hero_rank_stats: Fail to get heroStats.")
         return 0
 
-    for stat in stats:
-        for rank in range(1, 9):
-            cur.execute(
-                """
+    stats = _read_json(_hero_stats_cache_path(), "ingest_all_hero_rank_stats")
+
+    if not isinstance(stats, list):
+        print("ingest_all_hero_rank_stats: Unexpected heroStats payload.")
+        return 0
+
+    try:
+        for stat in stats:
+            for rank in range(1, 9):
+                cur.execute(
+                    """
                     INSERT OR REPLACE INTO hero_rank_stats
                     (
                         hero_id, rank_bucket, pick_count, win_count
-                    
                     )
                     VALUES(?, ?, ?, ?)
-                
                     """,
-                (stat["id"], rank, stat[f"{rank}_pick"], stat[f"{rank}_win"]),
-            )
+                    (
+                        stat["id"],
+                        str(rank),
+                        stat[f"{rank}_pick"],
+                        stat[f"{rank}_win"],
+                    ),
+                )
+    except (KeyError, TypeError) as e:
+        print(f"ingest_all_hero_rank_stats: Unexpected heroStats row: {e}")
+        return 0
 
     return 1
 
 
-# TABLE hero_item_popularity
+# TABLE: hero_benchmarks
 
 
-def get_hero_item_popularity(hero_id):
+def get_hero_benchmarks(hero_id):
+    """Fetch and cache benchmark percentile data for one hero.
 
-    path = _hero_items_cache_dir()
+    Args:
+        hero_id: OpenDota hero id.
 
-    path.mkdir(parents=True, exist_ok=True)
-
-    try:
-        res = _opendota_get(
-            f"https://api.opendota.com/api/heroes/{hero_id}/itemPopularity"
-        )
-
-        res.raise_for_status()
-
-        with open(
-            _hero_item_popularity_cache_path(hero_id), "w", encoding="utf-8"
-        ) as f:
-            json.dump(res.json(), f)
-        return 1
-    except requests.RequestException as e:
-        print(e)
-        return 0
-
-
-def get_all_hero_item_popularity():
-    """Fetch item popularity payloads for every hero in the cached hero list.
+    Writes:
+        api_data/hero_benchmarks/{hero_id}_benchmarks.json
 
     Returns:
-        ``1`` when every hero item popularity payload is fetched successfully.
-        Otherwise returns ``0``.
+        1 when the payload is fetched and written, otherwise 0.
     """
 
-    heroes_path = _heroes_cache_path()
-
-    if not heroes_path.exists():
-        if not get_heroes():
-            print("get_all_hero_item_popularity: Fail to get heroes.")
-            return 0
-
-    with open(heroes_path, "r", encoding="utf-8") as f:
-        heroes = json.load(f)
-
-    for hero in heroes:
-        hero_id = hero["id"]
-
-        if _hero_item_popularity_cache_path(hero_id).exists():
-            continue
-
-        if not get_hero_item_popularity(hero_id):
-            print(
-                "get_all_hero_item_popularity: "
-                f"Fail to get item popularity for hero_id={hero_id}."
-            )
-            return 0
-
-    return 1
-
-
-def ingest_hero_item_popularity(cur, hero_id):
-    path = _hero_item_popularity_cache_path(hero_id)
-
-    if not path.exists():
-        if not get_hero_item_popularity(hero_id):
-            print("ingest_hero_item_popularity: Fail to get hero item popularity.")
-            current_life_failed(cur)
-            return 0
-    with open(path, encoding="utf-8") as f:
-        hero_itemPopu = json.load(f)
-
-    if hero_itemPopu == None:
-        print("ingest_hero_item_popularity: Fail to get hero item popularity.")
-        current_life_failed(cur)
-        return 0
-
-    start_game = hero_itemPopu["start_game_items"]
-    early_game = hero_itemPopu["early_game_items"]
-    mid_game = hero_itemPopu["mid_game_items"]
-    late_game = hero_itemPopu["late_game_items"]
-
-    for item in start_game:
-        cur.execute(
-            """
-                    INSERT OR REPLACE INTO hero_item_popularity
-                    (
-                        hero_id, game_stage, item_key, item_count
-                    )
-                    VALUES(?, ?, ?, ?)
-                    """,
-            (
-                hero_id,
-                "start",
-                int(item),
-                start_game[item],
-            ),
-        )
-
-    for item in early_game:
-        cur.execute(
-            """
-                    INSERT OR REPLACE INTO hero_item_popularity
-                    (
-                        hero_id, game_stage, item_key, item_count
-                    )
-                    VALUES(?, ?, ?, ?)
-                    """,
-            (
-                hero_id,
-                "early",
-                int(item),
-                early_game[item],
-            ),
-        )
-
-    for item in mid_game:
-        cur.execute(
-            """
-                    INSERT OR REPLACE INTO hero_item_popularity
-                    (
-                        hero_id, game_stage, item_key, item_count
-                    )
-                    VALUES(?, ?, ?, ?)
-                    """,
-            (
-                hero_id,
-                "mid",
-                int(item),
-                mid_game[item],
-            ),
-        )
-
-    for item in late_game:
-        cur.execute(
-            """
-                    INSERT OR REPLACE INTO hero_item_popularity
-                    (
-                        hero_id, game_stage, item_key, item_count
-                    )
-                    VALUES(?, ?, ?, ?)
-                    """,
-            (
-                hero_id,
-                "late",
-                int(item),
-                late_game[item],
-            ),
-        )
-
-    return 1
-
-
-def ingest_all_hero_item_popularity(cur):
-    cur.execute("""
-                SELECT hero_id FROM heroes
-                """)
-    hero_ids = cur.fetchall()
-
-    for row in hero_ids:
-        if not ingest_hero_item_popularity(cur, row[0]):
-            print(
-                "ingest_all_hero_item_popularity: Fail to ingest hero item popularity."
-            )
-            return 0
-
-    return 1
-
-
-# TABLE hero_durations
-
-
-def get_hero_durations(hero_id):
-    path = _hero_durations_cashe_dir()
-
-    path.mkdir(parents=True, exist_ok=True)
-
-    try:
-        res = _opendota_get(f"https://api.opendota.com/api/heroes/{hero_id}/durations")
-
-        res.raise_for_status()
-
-        with open(_hero_durations_cashe_path(hero_id), "w", encoding="utf-8") as f:
-            json.dump(res.json(), f)
-
-        return 1
-    except requests.RequestException as e:
-        print(e)
-        return 0
-
-
-def get_all_hero_durations():
-    heroes_path = _heroes_cache_path()
-
-    if not heroes_path.exists():
-        if not get_heroes():
-            print("get_all_hero_durations: Fail to get heroes.")
-            return 0
-
-    with open(heroes_path, "r", encoding="utf-8") as f:
-        heroes = json.load(f)
-
-    for hero in heroes:
-        hero_id = hero["id"]
-
-        if _hero_durations_cashe_path(hero_id).exists():
-            continue
-
-        if not get_hero_durations(hero_id):
-            print(
-                "get_all_hero_durations: "
-                f"Fail to get hero durations for hero_id={hero_id}."
-            )
-            return 0
-
-    return 1
-
-
-def ingest_hero_durations(cur, hero_id):
-    path = _hero_durations_cashe_path(hero_id)
-
-    if not path.exists():
-        if not get_hero_durations(hero_id):
-            print("ingest_hero_durations: Fail to get hero durations.")
-            current_life_failed(cur)
-            return 0
-
-    with open(path, encoding="utf-8") as f:
-        hero_durations = json.load(f)
-
-    if hero_durations == None:
-        print("ingest_hero_durations: Fail to get hero durations.")
-        current_life_failed(cur)
-        return 0
-
-    for duration in hero_durations:
-        cur.execute(
-            """
-                    INSERT OR REPLACE INTO hero_durations
-                    (
-                        hero_id, duration_bin, games_played, wins
-                    )
-                    VALUES(?, ?, ?, ?)
-                    """,
-            (
-                hero_id,
-                duration["duration_bin"],
-                duration["games_played"],
-                duration["wins"],
-            ),
-        )
-
-    return 1
-
-
-def ingest_all_hero_durations(cur):
-    cur.execute("""
-                SELECT hero_id FROM heroes
-                """)
-    hero_ids = cur.fetchall()
-
-    for row in hero_ids:
-        if not ingest_hero_durations(cur, row[0]):
-            print("ingest_all_hero_durations: Fail to ingest hero durations.")
-            return 0
-
-    return 1
-
-
-# TABLE hero_benchmarks
+    return _fetch_json_to_cache(
+        "https://api.opendota.com/api/benchmarks",
+        _hero_benchmarks_cache_path(hero_id),
+        params={"hero_id": hero_id},
+        timeout=30,
+    )
 
 
 def get_all_hero_benchmarks():
-    heroes_path = _heroes_cache_path()
-    path = _hero_benchmarks_cashe_dir()
+    """Fetch benchmark cache files for every hero in heroes.json.
 
-    path.mkdir(parents=True, exist_ok=True)
+    Missing heroes.json is fetched automatically. Existing benchmark cache files
+    are reused.
 
-    if not heroes_path.exists():
-        if not get_heroes():
-            print("get_all_hero_benchmarks: Fail to get heroes.")
-            return 0
+    Returns:
+        1 when every hero has a benchmark cache file, otherwise 0.
+    """
 
-    with open(heroes_path, "r", encoding="utf-8") as f:
-        heroes = json.load(f)
-
-    for hero in heroes:
-        hero_id = hero["id"]
-
-        if _hero_benchmarks_cashe_path(hero_id).exists():
-            continue
-
-        try:
-            res = _opendota_get(
-                "https://api.opendota.com/api/benchmarks",
-                params={"hero_id": hero_id},
-                timeout=30,
-            )
-            res.raise_for_status()
-
-            with open(_hero_benchmarks_cashe_path(hero_id), "w", encoding="utf-8") as f:
-                json.dump(res.json(), f)
-        except requests.RequestException as e:
-            print(
-                "get_all_hero_benchmarks: "
-                f"Fail to get benchmarks for hero_id={hero_id}."
-            )
-            print(e)
-            return 0
-
-    return 1
+    return _get_all_per_hero(
+        _hero_benchmarks_cache_path,
+        get_hero_benchmarks,
+        "get_all_hero_benchmarks",
+    )
 
 
 def ingest_hero_benchmarks(cur, hero_id):
-    path = _hero_benchmarks_cashe_path(hero_id)
+    """Upsert benchmark percentile rows for one hero.
 
-    if not path.exists():
-        _hero_benchmarks_cashe_dir().mkdir(parents=True, exist_ok=True)
+    Args:
+        cur: SQLite cursor inside the caller's transaction.
+        hero_id: OpenDota hero id.
 
-        try:
-            res = _opendota_get(
-                "https://api.opendota.com/api/benchmarks",
-                params={"hero_id": hero_id},
-                timeout=30,
-            )
-            res.raise_for_status()
+    Reads:
+        api_data/hero_benchmarks/{hero_id}_benchmarks.json. The file is fetched
+        automatically when missing.
 
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(res.json(), f)
-        except requests.RequestException as e:
-            print("ingest_hero_benchmarks: Fail to get hero benchmarks.")
-            print(e)
-            current_life_failed(cur)
-            return 0
+    Writes:
+        One row per benchmark key and percentile.
 
-    with open(path, encoding="utf-8") as f:
-        hero_benchmarks = json.load(f)
+    Returns:
+        1 after all benchmark rows are written, otherwise 0.
+    """
 
-    if hero_benchmarks == None or "result" not in hero_benchmarks:
-        print("ingest_hero_benchmarks: Fail to get hero benchmarks.")
-        current_life_failed(cur)
+    path = _hero_benchmarks_cache_path(hero_id)
+
+    if not path.exists() and not get_hero_benchmarks(hero_id):
+        print(f"ingest_hero_benchmarks: Fail to get benchmarks for hero_id={hero_id}.")
         return 0
 
-    for benchmark_key, benchmark_rows in hero_benchmarks["result"].items():
-        for benchmark in benchmark_rows:
-            cur.execute(
-                """
-                        INSERT OR REPLACE INTO hero_benchmarks
-                        (
-                            hero_id, benchmark_key, percentile, benchmark_value
-                        )
-                        VALUES(?, ?, ?, ?)
-                        """,
-                (
-                    hero_id,
-                    benchmark_key,
-                    benchmark["percentile"],
-                    benchmark["value"],
-                ),
-            )
+    hero_benchmarks = _read_json(path, "ingest_hero_benchmarks")
+
+    if not isinstance(hero_benchmarks, dict) or not isinstance(
+        hero_benchmarks.get("result"), dict
+    ):
+        print("ingest_hero_benchmarks: Unexpected benchmark payload.")
+        return 0
+
+    try:
+        for benchmark_key, benchmark_rows in hero_benchmarks["result"].items():
+            for benchmark in benchmark_rows:
+                cur.execute(
+                    """
+                    INSERT OR REPLACE INTO hero_benchmarks
+                    (
+                        hero_id, benchmark_key, percentile, benchmark_value
+                    )
+                    VALUES(?, ?, ?, ?)
+                    """,
+                    (
+                        hero_id,
+                        benchmark_key,
+                        benchmark["percentile"],
+                        benchmark["value"],
+                    ),
+                )
+    except (KeyError, TypeError) as e:
+        print(f"ingest_hero_benchmarks: Unexpected benchmark row: {e}")
+        return 0
 
     return 1
 
 
 def ingest_all_hero_benchmarks(cur):
-    cur.execute("""
-                SELECT hero_id FROM heroes
-                """)
-    hero_ids = cur.fetchall()
+    """Fetch and ingest benchmark rows for every hero.
 
-    for row in hero_ids:
-        if not ingest_hero_benchmarks(cur, row[0]):
-            print("ingest_all_hero_benchmarks: Fail to ingest hero benchmarks.")
-            return 0
+    Args:
+        cur: SQLite cursor inside the caller's transaction.
 
-    return 1
+    Returns:
+        1 when all benchmark files are available and ingested, otherwise 0.
+    """
 
-
-# TABLE matches
-
-
-def get_matches(less_than_match_id):
-    ok, _, _ = _get_and_cache_matches(less_than_match_id)
-    return ok
-
-
-def get_all_matches(earliest_date, max_pages=None):
-    if max_pages is not None and max_pages < 0:
-        print("get_all_matches: max_pages must be non-negative.")
+    if not get_all_hero_benchmarks():
+        print("ingest_all_hero_benchmarks: Fail to get all hero benchmarks.")
         return 0
 
-    if max_pages == 0:
-        return (None, None)
+    heroes = _load_cached_heroes()
 
-    if isinstance(earliest_date, datetime):
-        cutoff_timestamp = int(earliest_date.timestamp())
-    else:
-        cutoff_timestamp = int(
-            datetime.fromisoformat(earliest_date)
-            .replace(tzinfo=timezone.utc)
-            .timestamp()
-        )
+    if heroes is None:
+        return 0
 
-    latest_cache_path = _matches_cashe_path(None)
+    for hero in heroes:
+        hero_id = hero.get("id")
 
-    if latest_cache_path.exists():
-        with open(latest_cache_path, "r", encoding="utf-8") as f:
-            cached_matches = json.load(f)
-
-        if cached_matches:
-            latest_cached_start_time = cached_matches[0]["start_time"]
-
-            if cutoff_timestamp < latest_cached_start_time:
-                return (None, None)
-
-    latest_match_id = None
-    boundary_file_match_id = None
-    less_than_match_id = None
-    pages_fetched = 0
-
-    while True:
-        ok, matches, _ = _get_and_cache_matches(less_than_match_id)
-
-        if not ok:
+        if hero_id is None:
+            print("ingest_all_hero_benchmarks: Missing hero id in heroes cache.")
             return 0
 
-        pages_fetched += 1
-
-        if not matches:
-            break
-
-        if latest_match_id is None:
-            latest_match_id = matches[0]["match_id"]
-
-        should_stop = False
-        current_file_match_id = matches[0]["match_id"]
-
-        for match in matches:
-            if match["start_time"] < cutoff_timestamp:
-                boundary_file_match_id = current_file_match_id
-                should_stop = True
-                break
-
-        if should_stop:
-            break
-
-        if max_pages is not None and pages_fetched >= max_pages:
-            break
-
-        less_than_match_id = matches[-1]["match_id"]
-
-    return (latest_match_id, boundary_file_match_id)
-
-
-def match_filter(matches):
-    filtered_matches = []
-
-    for match in matches:
-        if match.get("game_mode") != 22:
-            continue
-
-        if match.get("lobby_type") != 7:
-            continue
-
-        if match.get("avg_rank_tier") is None or match.get("avg_rank_tier") < 50:
-            continue
-
-        radiant_team = match.get("radiant_team") or []
-        dire_team = match.get("dire_team") or []
-
-        if any(str(hero_id) == "0" for hero_id in radiant_team + dire_team):
-            continue
-
-        filtered_matches.append(dict(match))
-
-    return filtered_matches
-
-
-def ingest_all_matches(cur, earliest_date):
-    if isinstance(earliest_date, datetime):
-        cutoff_timestamp = int(earliest_date.timestamp())
-    else:
-        cutoff_timestamp = int(
-            datetime.fromisoformat(earliest_date)
-            .replace(tzinfo=timezone.utc)
-            .timestamp()
-        )
-
-    for path in _matches_cashe_paths_for_ingest():
-        with open(path, "r", encoding="utf-8") as f:
-            matches = json.load(f)
-
-        if matches is None:
-            continue
-
-        if not matches:
-            continue
-
-        filtered_matches = match_filter(matches)
-
-        for match in filtered_matches:
-            if match["start_time"] < cutoff_timestamp:
-                continue
-
-            cur.execute(
-                """
-                    INSERT OR REPLACE INTO matches
-                    (
-                        match_id, match_seq_num, radiant_win, start_time,
-                        duration, lobby_type, game_mode, avg_rank_tier,
-                        num_rank_tier, cluster
-                    )
-                    VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                (
-                    match["match_id"],
-                    match["match_seq_num"],
-                    match["radiant_win"],
-                    match["start_time"],
-                    match["duration"],
-                    match["lobby_type"],
-                    match["game_mode"],
-                    match["avg_rank_tier"],
-                    match["num_rank_tier"],
-                    match["cluster"],
-                ),
+        if not ingest_hero_benchmarks(cur, hero_id):
+            print(
+                f"ingest_all_hero_benchmarks: Fail to ingest benchmarks for hero_id={hero_id}."
             )
-
-            for slot_index, hero_id in enumerate(match["radiant_team"]):
-                cur.execute(
-                    """
-                        INSERT OR REPLACE INTO match_lineups
-                        (
-                            match_id, side, slot_index, hero_id
-                        )
-                        VALUES(?, ?, ?, ?)
-                        """,
-                    (
-                        match["match_id"],
-                        "radiant",
-                        slot_index,
-                        hero_id,
-                    ),
-                )
-
-            for slot_index, hero_id in enumerate(match["dire_team"]):
-                cur.execute(
-                    """
-                        INSERT OR REPLACE INTO match_lineups
-                        (
-                            match_id, side, slot_index, hero_id
-                        )
-                        VALUES(?, ?, ?, ?)
-                        """,
-                    (
-                        match["match_id"],
-                        "dire",
-                        slot_index,
-                        hero_id,
-                    ),
-                )
-
-        if any(match["start_time"] < cutoff_timestamp for match in matches):
-            return 1
-
-    return 1
-
-
-# TABLE hero_ranking
-
-
-def get_player_hero_ranking(account_id):
-    path = _players_cache_dir()
-    path.mkdir(parents=True, exist_ok=True)
-
-    try:
-        res = _opendota_get(
-            f"https://api.opendota.com/api/players/{account_id}/rankings", timeout=30
-        )
-
-        res.raise_for_status()
-
-        with open(
-            _player_hero_ranking_cashe_path(account_id), "w", encoding="utf-8"
-        ) as f:
-            json.dump(res.json(), f)
-        return 1
-    except requests.RequestException as e:
-        print(e)
-        return 0
-
-
-def ingest_player_hero_ranking(cur, account_id):
-    path = _player_hero_ranking_cashe_path(account_id)
-
-    if not path.exists():
-        if not get_player_hero_ranking(account_id):
-            print("ingest_player_hero_ranking: Fail to get player hero ranking.")
             return 0
 
-    with open(path, "r", encoding="utf-8") as f:
-        hero_rankings = json.load(f)
-
-    if hero_rankings == None:
-        print("ingest_player_hero_ranking: Fail to get player hero ranking.")
-        return 0
-
-    for hero_ranking in hero_rankings:
-        cur.execute(
-            """
-            INSERT OR REPLACE INTO hero_ranking
-            (
-                account_id, hero_id, score, percent_rank
-            )
-            VALUES(?, ?, ?, ?)
-            """,
-            (
-                account_id,
-                hero_ranking["hero_id"],
-                hero_ranking["score"],
-                hero_ranking["percent_rank"],
-            ),
-        )
-
     return 1
-
-
-# TABLE wardmap
-
-
-def get_player_wardmap(account_id):
-    path = _players_cache_dir()
-    path.mkdir(parents=True, exist_ok=True)
-
-    teams = (
-        ("radiant", 1),
-        ("dire", 0),
-    )
-
-    try:
-        for team, is_radiant in teams:
-            res = _opendota_get(
-                f"https://api.opendota.com/api/players/{account_id}/wardmap",
-                params={
-                    "game_mode": 22,
-                    "lobby_type": 7,
-                    "is_radiant": is_radiant,
-                },
-                timeout=30,
-            )
-
-            res.raise_for_status()
-
-            with open(
-                _player_wardmap_cashe_path(account_id, team), "w", encoding="utf-8"
-            ) as f:
-                json.dump(res.json(), f)
-
-        return 1
-    except requests.RequestException as e:
-        print(e)
-        return 0
-
-
-def ingest_player_wardmap(cur, account_id):
-    teams = (
-        ("radiant", 1),
-        ("dire", 0),
-    )
-
-    if any(
-        not _player_wardmap_cashe_path(account_id, team).exists() for team, _ in teams
-    ):
-        if not get_player_wardmap(account_id):
-            print("ingest_player_wardmap: Fail to get player wardmap.")
-            return 0
-
-    for team, is_radiant in teams:
-        path = _player_wardmap_cashe_path(account_id, team)
-
-        with open(path, "r", encoding="utf-8") as f:
-            wardmap = json.load(f)
-
-        if wardmap == None:
-            print("ingest_player_wardmap: Fail to get player wardmap.")
-            return 0
-
-        for ward_type, x_map in wardmap.items():
-            for x, y_map in x_map.items():
-                for y, count in y_map.items():
-                    cur.execute(
-                        """
-                        INSERT OR REPLACE INTO wardmap
-                        (
-                            account_id, ward_type, is_radiant, x, y, count
-                        )
-                        VALUES(?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            account_id,
-                            ward_type,
-                            is_radiant,
-                            int(x),
-                            int(y),
-                            int(count),
-                        ),
-                    )
-
-    return 1
-
-
-def _get_api_tables_concurrently(tables):
-    tables = tuple(tables)
-
-    if not tables:
-        return 1
-
-    all_ok = 1
-    max_workers = min(len(tables), OPEN_DOTA_MAX_CONCURRENT_TABLES)
-
-    with futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-        future_to_table = {
-            executor.submit(get_all_from_api, table): table for table in tables
-        }
-
-        for future in futures.as_completed(future_to_table):
-            table = future_to_table[future]
-
-            try:
-                result = future.result()
-            except Exception as e:
-                print(f"get_all_from_api: Fail to get {table}: {e}")
-                all_ok = 0
-                continue
-
-            if not result:
-                print(f"get_all_from_api: Fail to get {table}.")
-                all_ok = 0
-
-    return all_ok
 
 
 def get_all_from_api(table):
+    """Fetch cache files for one retained data area.
+
+    Args:
+        table: Data area selector. Supported values are heroes, hero_stats or
+            hero_rank_stats, hero_matchups or matchups, hero_benchmarks or
+            benchmarks, and all.
+
+    Returns:
+        1 when the selected cache files are available, otherwise 0.
+    """
+
     table_key = str(table).strip().lower()
 
     match table_key:
         case "heroes":
             return get_heroes()
-        case "herostats" | "hero_stats":
+        case "herostats" | "hero_stats" | "hero_rank_stats":
             return get_heroStats()
         case "hero_matchups" | "matchups":
             return get_all_hero_matchups()
-        case "hero_item_popularity" | "hero_items" | "item_popularity":
-            return get_all_hero_item_popularity()
-        case "hero_durations" | "durations":
-            return get_all_hero_durations()
         case "hero_benchmarks" | "benchmarks":
             return get_all_hero_benchmarks()
         case "all":
-            if not _get_api_tables_concurrently(("heroes", "hero_stats")):
-                return 0
-
-            return _get_api_tables_concurrently(
-                (
-                    "hero_matchups",
-                    "hero_item_popularity",
-                    "hero_durations",
-                    "hero_benchmarks",
-                )
+            return (
+                get_heroes()
+                and get_heroStats()
+                and get_all_hero_matchups()
+                and get_all_hero_benchmarks()
             )
         case _:
             print(f"get_all_from_api: Unknown table '{table}'.")
             return 0
 
 
-# full player ingest
-
-
-def full_player_ingest(account_id):
-    """Fetch and ingest all currently supported player-specific data.
-
-    Args:
-        account_id: OpenDota account ID to ingest.
-
-    Returns:
-        ``1`` when player profile, player matches, hero rankings, and wardmap
-        data are written successfully. Otherwise rolls back this operation and
-        returns ``0``.
-    """
-
-    con = sqlite3.connect(PATH)
-    cur = con.cursor()
-
-    def finish(result):
-        if result:
-            con.commit()
-        else:
-            con.rollback()
-        cur.close()
-        con.close()
-        return result
-
-    try:
-        initialize_allTABLE(cur)
-
-        if not get_player(account_id):
-            print(
-                f"full_player_ingest: Fail to get player for account_id={account_id}."
-            )
-            return finish(0)
-
-        if not get_player_hero_ranking(account_id):
-            print(
-                "full_player_ingest: "
-                f"Fail to get player hero ranking for account_id={account_id}."
-            )
-            return finish(0)
-
-        if not get_player_matches(account_id):
-            print(
-                f"full_player_ingest: Fail to get player matches for account_id={account_id}."
-            )
-            return finish(0)
-
-        if not get_player_wardmap(account_id):
-            print(
-                f"full_player_ingest: Fail to get wardmap for account_id={account_id}."
-            )
-            return finish(0)
-
-        if not ingest_player(cur, account_id):
-            print(
-                f"full_player_ingest: Fail to ingest player for account_id={account_id}."
-            )
-            return finish(0)
-
-        if not ingest_player_hero_ranking(cur, account_id):
-            print(
-                "full_player_ingest: "
-                f"Fail to ingest player hero ranking for account_id={account_id}."
-            )
-            return finish(0)
-
-        if not ingest_player_matches(cur, account_id):
-            print(
-                f"full_player_ingest: Fail to ingest player matches for account_id={account_id}."
-            )
-            return finish(0)
-
-        if not ingest_player_wardmap(cur, account_id):
-            print(
-                "full_player_ingest: "
-                f"Fail to ingest wardmap for account_id={account_id}."
-            )
-            return finish(0)
-
-        return finish(1)
-    except Exception as e:
-        print(f"full_player_ingest: {e}")
-        return finish(0)
-
-
-def clear_all_players():
-    """Delete all player-specific rows from SQLite and clear player caches.
-
-    Clears:
-        - players
-        - player_matches
-        - hero_ranking
-        - wardmap
-        - files under ``api_data/players``
-
-    Returns:
-        ``1`` on success. Otherwise rolls back this operation and returns ``0``.
-    """
-
-    con = sqlite3.connect(PATH)
-    cur = con.cursor()
-
-    def finish(result):
-        if result:
-            con.commit()
-        else:
-            con.rollback()
-        cur.close()
-        con.close()
-        return result
-
-    try:
-        initialize_allTABLE(cur)
-        cur.execute("DELETE FROM player_matches")
-        cur.execute("DELETE FROM hero_ranking")
-        cur.execute("DELETE FROM wardmap")
-        cur.execute("DELETE FROM players")
-        _clear_directory_contents(_players_cache_dir())
-        return finish(1)
-    except Exception as e:
-        print(f"clear_all_players: {e}")
-        return finish(0)
-
-
-
-# full matches ingest
-
-
-def full_matches_ingest(earliest_date, max_pages=None):
-    """Fetch and ingest public match data from OpenDota.
-
-    Args:
-        earliest_date: Oldest match start date to include. Accepts either a
-            ``datetime`` object or an ISO date/datetime string.
-        max_pages: Optional maximum number of OpenDota public match pages to
-            fetch before ingesting cached matches. Use ``0`` to skip fetching
-            and ingest only existing cache files.
-
-    Returns:
-        ``1`` when match cache files are fetched and matching rows are written
-        successfully. Otherwise rolls back this operation and returns ``0``.
-    """
-
-    con = sqlite3.connect(PATH)
-    cur = con.cursor()
-
-    def finish(result):
-        if result:
-            con.commit()
-        else:
-            con.rollback()
-        cur.close()
-        con.close()
-        return result
-
-    try:
-        initialize_allTABLE(cur)
-
-        if not get_all_matches(earliest_date, max_pages=max_pages):
-            print(f"full_matches_ingest: Fail to get matches since {earliest_date}.")
-            return finish(0)
-
-        if not ingest_all_matches(cur, earliest_date):
-            print(f"full_matches_ingest: Fail to ingest matches since {earliest_date}.")
-            return finish(0)
-
-        return finish(1)
-    except Exception as e:
-        print(f"full_matches_ingest: {e}")
-        return finish(0)
-
-
-# clear matches
-
-
-def clear_all_matches():
-    """Delete all match-related rows from SQLite.
-
-    Clears:
-        - match_lineups
-        - matches
-
-    Returns:
-        ``1`` on success. Otherwise rolls back this operation and returns ``0``.
-    """
-
-    con = sqlite3.connect(PATH)
-    cur = con.cursor()
-
-    def finish(result):
-        if result:
-            con.commit()
-        else:
-            con.rollback()
-        cur.close()
-        con.close()
-        return result
-
-    try:
-        initialize_allTABLE(cur)
-        cur.execute("DELETE FROM match_lineups")
-        cur.execute("DELETE FROM matches")
-        return finish(1)
-    except Exception as e:
-        print(f"clear_all_matches: {e}")
-        return finish(0)
-
-
-# full cycle
-
-
 def run_full_ingest():
-    """Run one complete local ingestion lifecycle.
+    """Refresh all four retained tables in one SQLite transaction.
 
     Flow:
-        - ensure tables exist
-        - create one ``dataset_runs`` row in ``running``
-        - fetch required OpenDota API data with concurrent workers
-        - ingest heroes
-        - ingest all hero matchups
-        - ingest all hero rank stats
-        - ingest all hero item popularity
-        - ingest all hero durations
-        - ingest all hero benchmarks
-        - commit written data
+        1. Create missing retained tables.
+        2. Fetch cache files for heroes, hero_stats, hero_matchups, and
+           hero_benchmarks.
+        3. Ingest heroes, hero_matchups, hero_rank_stats, and hero_benchmarks.
+        4. Commit on success or rollback on the first failed step.
 
     Returns:
-        ``1`` when the run finishes. Otherwise returns ``0`` when API fetching
-        fails.
+        1 when all tables are refreshed successfully, otherwise 0.
+
+    Notes:
+        There is no dataset_runs status row or standalone checker step in this
+        flow. Errors are handled by each step's 1/0 return value and the
+        surrounding transaction.
     """
 
-    con = sqlite3.connect(PATH)
-
-    cur = con.cursor()
-
-    initialize_allTABLE(cur)
-
-    source = "opendota"
-    note = "showkvk"
-
-    start_new_lifecycle(source, note, cur)
-
-    if not get_all_from_api("all"):
-        current_life_failed(cur)
-
-    if not check_lifecycle_ok(cur):
-        con.commit()
-        con.close()
-        return 0
-
-    ingest_heroes(cur)
-
-    if not check_lifecycle_ok(cur):
-        con.commit()
-        con.close()
-        return 0
-
-    ingest_all_hero_matchups(cur)
-
-    if not check_lifecycle_ok(cur):
-        con.commit()
-        con.close()
-        return 0
-
-    ingest_all_hero_rank_stats(cur)
-
-    if not check_lifecycle_ok(cur):
-        con.commit()
-        con.close()
-        return 0
-
-    ingest_all_hero_item_popularity(cur)
-
-    if not check_lifecycle_ok(cur):
-        con.commit()
-        con.close()
-        return 0
-
-    ingest_all_hero_durations(cur)
-
-    if not check_lifecycle_ok(cur):
-        con.commit()
-        con.close()
-        return 0
-
-    ingest_all_hero_benchmarks(cur)
-
-    if not check_lifecycle_ok(cur):
-        con.commit()
-        con.close()
-        return 0
-
-    current_life_success(cur)
-    con.commit()
-    con.close()
-    return 1
-
-# clear all the old data in sql
-def clear_sql_trash():
     con = sqlite3.connect(PATH)
     cur = con.cursor()
 
     try:
-        cur.execute("""
-                    SELECT run_id
-                    FROM dataset_runs
-                    ORDER BY run_id DESC
-                    LIMIT 3
-                    """)
-        kept_run_ids_desc = [row[0] for row in cur.fetchall()]
+        initialize_allTABLE(cur)
 
-        if not kept_run_ids_desc:
-            con.commit()
-            con.close()
-            return 1
-
-        kept_run_ids = sorted(kept_run_ids_desc)
-        placeholders = ", ".join("?" for _ in kept_run_ids)
-
-        cur.execute(
-            f"""
-            DELETE FROM dataset_runs
-            WHERE run_id NOT IN ({placeholders})
-            """,
-            kept_run_ids,
+        steps = (
+            ("fetch API cache", lambda: get_all_from_api("all")),
+            ("ingest heroes", lambda: ingest_heroes(cur)),
+            ("ingest hero matchups", lambda: ingest_all_hero_matchups(cur)),
+            ("ingest hero rank stats", lambda: ingest_all_hero_rank_stats(cur)),
+            ("ingest hero benchmarks", lambda: ingest_all_hero_benchmarks(cur)),
         )
 
+        for label, step in steps:
+            if not step():
+                print(f"run_full_ingest: Failed to {label}.")
+                con.rollback()
+                return 0
+
         con.commit()
-        con.close()
         return 1
     except Exception as e:
-        print(f"clear_sql_trash: {e}")
+        print(f"run_full_ingest: {e}")
         con.rollback()
-        con.close()
         return 0
-    pass
+    finally:
+        cur.close()
+        con.close()
