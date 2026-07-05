@@ -1,5 +1,7 @@
 use std::{
     collections::HashMap,
+    fs::File,
+    io::{BufReader, BufWriter},
     path::{Path, PathBuf},
 };
 
@@ -12,29 +14,10 @@ const HERO_STATS_URL: &str = "https://api.opendota.com/api/heroStats";
 const BENCHMARKS_URL: &str = "https://api.opendota.com/api/benchmarks";
 
 pub async fn run_full_ingest() -> Result<(), String> {
-    let client = Client::new();
-    let heroes = fetch_array(client.get(HEROES_URL), "heroes").await?;
-    let hero_stats = fetch_array(client.get(HERO_STATS_URL), "heroStats").await?;
+    fetch_all_to_cache().await?;
 
-    let mut matchups_by_hero = Vec::new();
-    let mut benchmarks_by_hero = Vec::new();
-
-    for hero in &heroes {
-        let hero_id = required_i64(hero, "id")?;
-
-        let matchups_url = format!("https://api.opendota.com/api/heroes/{hero_id}/matchups");
-        let matchups = fetch_array(client.get(matchups_url), "hero matchups").await?;
-        matchups_by_hero.push((hero_id, matchups));
-
-        let benchmarks = fetch_value(
-            client
-                .get(BENCHMARKS_URL)
-                .query(&[("hero_id", hero_id.to_string())]),
-            "hero benchmarks",
-        )
-        .await?;
-        benchmarks_by_hero.push((hero_id, benchmarks));
-    }
+    let heroes = load_cached_array(&heroes_cache_path(), "heroes cache")?;
+    let hero_stats = load_cached_array(&hero_stats_cache_path(), "heroStats cache")?;
 
     let db_path = database_path()?;
     let mut con = Connection::open(db_path).map_err(|e| e.to_string())?;
@@ -42,16 +25,57 @@ pub async fn run_full_ingest() -> Result<(), String> {
 
     ingest_heroes(&tx, &heroes, &hero_stats)?;
     ingest_hero_rank_stats(&tx, &hero_stats)?;
-
-    for (hero_id, matchups) in &matchups_by_hero {
-        ingest_hero_matchups(&tx, *hero_id, matchups)?;
-    }
-
-    for (hero_id, benchmarks) in &benchmarks_by_hero {
-        ingest_hero_benchmarks(&tx, *hero_id, benchmarks)?;
-    }
+    ingest_all_hero_matchups(&tx, &heroes)?;
+    ingest_all_hero_benchmarks(&tx, &heroes)?;
 
     tx.commit().map_err(|e| e.to_string())?;
+    clear_static_data_cache()?;
+    Ok(())
+}
+
+async fn fetch_all_to_cache() -> Result<(), String> {
+    let client = Client::new();
+
+    ensure_json_cache(client.get(HEROES_URL), &heroes_cache_path(), "heroes").await?;
+    ensure_json_cache(
+        client.get(HERO_STATS_URL),
+        &hero_stats_cache_path(),
+        "heroStats",
+    )
+    .await?;
+
+    let heroes = load_cached_array(&heroes_cache_path(), "heroes cache")?;
+
+    for hero in &heroes {
+        let hero_id = required_i64(hero, "id")?;
+
+        ensure_json_cache(
+            client.get(format!(
+                "https://api.opendota.com/api/heroes/{hero_id}/matchups"
+            )),
+            &hero_matchup_cache_path(hero_id),
+            "hero matchups",
+        )
+        .await?;
+
+        ensure_json_cache(
+            client
+                .get(BENCHMARKS_URL)
+                .query(&[("hero_id", hero_id.to_string())]),
+            &hero_benchmarks_cache_path(hero_id),
+            "hero benchmarks",
+        )
+        .await?;
+    }
+
+    Ok(())
+}
+
+fn clear_static_data_cache() -> Result<(), String> {
+    remove_file_if_exists(&heroes_cache_path())?;
+    remove_file_if_exists(&hero_stats_cache_path())?;
+    clear_directory(&hero_matchups_dir())?;
+    clear_directory(&hero_benchmarks_dir())?;
     Ok(())
 }
 
@@ -65,8 +89,57 @@ fn workspace_root() -> Result<PathBuf, String> {
         .ok_or_else(|| "failed to resolve workspace root".to_string())
 }
 
+fn api_data_root() -> Result<PathBuf, String> {
+    Ok(workspace_root()?.join("api_data"))
+}
+
 fn database_path() -> Result<PathBuf, String> {
     Ok(workspace_root()?.join("sql").join("database.db"))
+}
+
+fn heroes_cache_path() -> PathBuf {
+    api_data_root().unwrap().join("heroes.json")
+}
+
+fn hero_stats_cache_path() -> PathBuf {
+    api_data_root().unwrap().join("hero_stats.json")
+}
+
+fn hero_matchups_dir() -> PathBuf {
+    api_data_root().unwrap().join("matchups")
+}
+
+fn hero_matchup_cache_path(hero_id: i64) -> PathBuf {
+    hero_matchups_dir().join(format!("{hero_id}.json"))
+}
+
+fn hero_benchmarks_dir() -> PathBuf {
+    api_data_root().unwrap().join("hero_benchmarks")
+}
+
+fn hero_benchmarks_cache_path(hero_id: i64) -> PathBuf {
+    hero_benchmarks_dir().join(format!("{hero_id}_benchmarks.json"))
+}
+
+async fn fetch_json_to_cache(
+    request: RequestBuilder,
+    cache_path: &Path,
+    label: &str,
+) -> Result<(), String> {
+    let payload = fetch_value(request, label).await?;
+    write_json(cache_path, &payload, label)
+}
+
+async fn ensure_json_cache(
+    request: RequestBuilder,
+    cache_path: &Path,
+    label: &str,
+) -> Result<(), String> {
+    if cache_path.exists() {
+        return Ok(());
+    }
+
+    fetch_json_to_cache(request, cache_path, label).await
 }
 
 async fn fetch_value(request: RequestBuilder, label: &str) -> Result<Value, String> {
@@ -81,13 +154,61 @@ async fn fetch_value(request: RequestBuilder, label: &str) -> Result<Value, Stri
         .map_err(|e| format!("failed to parse {label}: {e}"))
 }
 
-async fn fetch_array(request: RequestBuilder, label: &str) -> Result<Vec<Value>, String> {
-    let payload = fetch_value(request, label).await?;
+fn write_json(path: &Path, payload: &Value, label: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create cache directory for {label}: {e}"))?;
+    }
 
-    payload
+    let file =
+        File::create(path).map_err(|e| format!("failed to create cache file for {label}: {e}"))?;
+    let writer = BufWriter::new(file);
+
+    serde_json::to_writer(writer, payload)
+        .map_err(|e| format!("failed to write cache file for {label}: {e}"))
+}
+
+fn remove_file_if_exists(path: &Path) -> Result<(), String> {
+    if path.exists() {
+        std::fs::remove_file(path).map_err(|e| format!("failed to remove {:?}: {e}", path))?;
+    }
+
+    Ok(())
+}
+
+fn clear_directory(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Ok(());
+    }
+
+    for entry in std::fs::read_dir(path).map_err(|e| format!("failed to read {:?}: {e}", path))? {
+        let entry = entry.map_err(|e| format!("failed to read entry in {:?}: {e}", path))?;
+        let child_path = entry.path();
+
+        if child_path.is_dir() {
+            std::fs::remove_dir_all(&child_path)
+                .map_err(|e| format!("failed to remove directory {:?}: {e}", child_path))?;
+        } else {
+            std::fs::remove_file(&child_path)
+                .map_err(|e| format!("failed to remove file {:?}: {e}", child_path))?;
+        }
+    }
+
+    Ok(())
+}
+
+fn load_cached_value(path: &Path, label: &str) -> Result<Value, String> {
+    let file = File::open(path).map_err(|e| format!("failed to open {label}: {e}"))?;
+    let reader = BufReader::new(file);
+
+    serde_json::from_reader(reader).map_err(|e| format!("failed to parse {label}: {e}"))
+}
+
+fn load_cached_array(path: &Path, label: &str) -> Result<Vec<Value>, String> {
+    load_cached_value(path, label)?
         .as_array()
         .cloned()
-        .ok_or_else(|| format!("{label} payload is not an array"))
+        .ok_or_else(|| format!("{label} is not an array"))
 }
 
 fn build_stats_by_id<'a>(hero_stats: &'a [Value]) -> Result<HashMap<i64, &'a Value>, String> {
@@ -206,6 +327,17 @@ fn ingest_hero_rank_stats(tx: &Transaction<'_>, hero_stats: &[Value]) -> Result<
     Ok(())
 }
 
+fn ingest_all_hero_matchups(tx: &Transaction<'_>, heroes: &[Value]) -> Result<(), String> {
+    for hero in heroes {
+        let hero_id = required_i64(hero, "id")?;
+        let matchups =
+            load_cached_array(&hero_matchup_cache_path(hero_id), "hero matchup cache")?;
+        ingest_hero_matchups(tx, hero_id, &matchups)?;
+    }
+
+    Ok(())
+}
+
 fn ingest_hero_matchups(
     tx: &Transaction<'_>,
     hero_a_id: i64,
@@ -241,6 +373,17 @@ fn ingest_hero_matchups(
             raw_winrate,
         ])
         .map_err(|e| e.to_string())?;
+    }
+
+    Ok(())
+}
+
+fn ingest_all_hero_benchmarks(tx: &Transaction<'_>, heroes: &[Value]) -> Result<(), String> {
+    for hero in heroes {
+        let hero_id = required_i64(hero, "id")?;
+        let benchmarks =
+            load_cached_value(&hero_benchmarks_cache_path(hero_id), "hero benchmark cache")?;
+        ingest_hero_benchmarks(tx, hero_id, &benchmarks)?;
     }
 
     Ok(())
@@ -315,7 +458,7 @@ fn required_bool_i64(row: &Value, key: &str) -> Result<i64, String> {
     let value = required_value(row, key)?;
 
     if let Some(flag) = value.as_bool() {
-        return Ok(i64::from(flag));
+        return Ok(if flag { 1 } else { 0 });
     }
 
     value
