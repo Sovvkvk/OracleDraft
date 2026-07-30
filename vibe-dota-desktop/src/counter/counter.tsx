@@ -34,13 +34,18 @@ function CounterHeroBlock({
   localizedName,
   winrate,
 }: CounterHeroBlockProps) {
+  const winrateClass =
+    winrate >= 0.5
+      ? "counter-hero-winrate is-good-rate"
+      : "counter-hero-winrate is-bad-rate";
+
   return (
     <div className="counter-hero-block">
       <span className="counter-hero-id">
         Hero ID: {heroId}
         {localizedName ? ` - ${localizedName}` : ""}
       </span>
-      <span className="counter-hero-winrate">
+      <span className={winrateClass}>
         Winrate: {winrate.toFixed(6)} ({(winrate * 100).toFixed(2)}%)
       </span>
     </div>

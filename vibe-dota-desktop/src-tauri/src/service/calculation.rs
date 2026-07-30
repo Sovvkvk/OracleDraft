@@ -1,11 +1,23 @@
 use crate::service::database::{self, get_hero_ids};
+use crate::service::player::OneHeroInPool;
 use std::collections::HashMap;
 
-pub fn smoothed_winrate(hero_id: i32, rank_bucket: [bool; 8]) -> Result<f64, rusqlite::Error> {
-    const PRIOR_STRENGTH: f64 = 100.0;
+const MIN_PLAYER_HERO_GAMES: i32 = 15;
 
+pub fn smoothed_winrate(hero_id: i32, rank_bucket: [bool; 8]) -> Result<f64, rusqlite::Error> {
     let pick_counts = database::get_pick_count(hero_id)?;
     let win_counts = database::get_win_count(hero_id)?;
+
+    calculate_smoothed_winrate(pick_counts, win_counts, rank_bucket)
+        .map_err(|_| rusqlite::Error::InvalidQuery)
+}
+
+pub fn calculate_smoothed_winrate(
+    games: [i32; 8],
+    wins: [i32; 8],
+    rank_bucket: [bool; 8],
+) -> Result<f64, String> {
+    const PRIOR_STRENGTH: f64 = 100.0;
 
     let mut selected_picks = 0_i64;
     let mut selected_wins = 0_i64;
@@ -13,8 +25,18 @@ pub fn smoothed_winrate(hero_id: i32, rank_bucket: [bool; 8]) -> Result<f64, rus
     let mut total_wins = 0_i64;
 
     for index in 0..8 {
-        let picks = i64::from(pick_counts[index]);
-        let wins = i64::from(win_counts[index]);
+        if games[index] < 0 {
+            return Err(format!("games at rank bucket {index} cannot be negative"));
+        }
+        if wins[index] < 0 {
+            return Err(format!("wins at rank bucket {index} cannot be negative"));
+        }
+        if wins[index] > games[index] {
+            return Err(format!("wins at rank bucket {index} cannot exceed games"));
+        }
+
+        let picks = i64::from(games[index]);
+        let wins = i64::from(wins[index]);
 
         total_picks += picks;
         total_wins += wins;
@@ -71,7 +93,7 @@ pub fn smoothed_winrate_counter(
 ) -> Result<f64, rusqlite::Error> {
     const ALL_RANK_BUCKETS: [bool; 8] = [true; 8];
     const HERO_STRENGTH_WEIGHT: f64 = 0.5;
-    const MATCHUP_PRIOR_STRENGTH: f64 = 20.0;
+    const MATCHUP_PRIOR_STRENGTH: f64 = 200.0;
     const RANK_ADJUSTMENT_WEIGHT: f64 = 0.5;
 
     let games_played = f64::from(database::get_games_played(hero_a, hero_b)?);
@@ -121,7 +143,9 @@ pub fn sorted_smoothed_winrate_counter(
 }
 
 fn logit(probability: f64) -> f64 {
-    let probability = clamp_probability(probability);
+    const EPSILON: f64 = 1e-6;
+
+    let probability = probability.clamp(EPSILON, 1.0 - EPSILON);
     (probability / (1.0 - probability)).ln()
 }
 
@@ -129,8 +153,82 @@ fn sigmoid(value: f64) -> f64 {
     1.0 / (1.0 + (-value).exp())
 }
 
-fn clamp_probability(probability: f64) -> f64 {
-    const EPSILON: f64 = 1e-6;
+// player hero pool winrate
+pub fn player_hero_winrate(hero_id: i32, games: i32, win: i32, rank: i32) -> Result<f64, String> {
+    const PLAYER_PRIOR_STRENGTH: f64 = 20.0;
 
-    probability.clamp(EPSILON, 1.0 - EPSILON)
+    if !(0..=7).contains(&rank) {
+        return Err("rank must be between 0 and 7".to_string());
+    }
+    if games < 0 {
+        return Err("games cannot be negative".to_string());
+    }
+    if win < 0 {
+        return Err("win cannot be negative".to_string());
+    }
+    if win > games {
+        return Err("win cannot exceed games".to_string());
+    }
+    if games < MIN_PLAYER_HERO_GAMES {
+        return Err(format!("games must be at least {MIN_PLAYER_HERO_GAMES}"));
+    }
+
+    let mut rank_bucket = [false; 8];
+    rank_bucket[rank as usize] = true;
+
+    let hero_rank_winrate =
+        smoothed_winrate(hero_id, rank_bucket).map_err(|error| error.to_string())?;
+
+    Ok((f64::from(win) + PLAYER_PRIOR_STRENGTH * hero_rank_winrate)
+        / (f64::from(games) + PLAYER_PRIOR_STRENGTH))
+}
+
+pub fn sorted_hero_winrate(
+    all_hero: Vec<OneHeroInPool>,
+    rank: i32,
+) -> Result<[Vec<(i32, f64)>; 3], String> {
+    if !(0..=7).contains(&rank) {
+        return Err("rank must be between 0 and 7".to_string());
+    }
+
+    let mut result: [Vec<(i32, f64)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+
+    for hero in all_hero {
+        // index = 0 is hero pool
+        if hero.games < 0
+            || hero.win < 0
+            || hero.win > hero.games
+            || hero.games >= MIN_PLAYER_HERO_GAMES
+        {
+            let winrate_hero_pool = player_hero_winrate(hero.hero_id, hero.games, hero.win, rank)?;
+            result[0].push((hero.hero_id, winrate_hero_pool));
+        }
+
+        // index = 1 is favorite ally hero
+        if hero.with_games < 0
+            || hero.with_win < 0
+            || hero.with_win > hero.with_games
+            || hero.with_games >= MIN_PLAYER_HERO_GAMES
+        {
+            let winrate_favorite_ally =
+                player_hero_winrate(hero.hero_id, hero.with_games, hero.with_win, rank)?;
+            result[1].push((hero.hero_id, winrate_favorite_ally));
+        }
+
+        // index = 2 is "least favorite enemy hero
+        if hero.against_games < 0
+            || hero.against_win < 0
+            || hero.against_win > hero.against_games
+            || hero.against_games >= MIN_PLAYER_HERO_GAMES
+        {
+            let winrate_least_favorite_enemy =
+                player_hero_winrate(hero.hero_id, hero.against_games, hero.against_win, rank)?;
+            result[2].push((hero.hero_id, winrate_least_favorite_enemy));
+        }
+    }
+
+    result[0].sort_by(|a, b| b.1.total_cmp(&a.1));
+    result[1].sort_by(|a, b| b.1.total_cmp(&a.1));
+    result[2].sort_by(|a, b| b.1.total_cmp(&a.1));
+    Ok(result)
 }

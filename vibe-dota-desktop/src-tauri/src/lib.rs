@@ -10,9 +10,12 @@ pub fn run() {
             command::database::get_hero_ids,
             command::database::get_all_hero_info,
             command::calculation::get_sorted_smoothed_winrate_counter,
+            command::calculation::get_sorted_hero_winrate,
             command::player::search_personname,
             command::player::serch_player,
-            command::player::recent_matches
+            command::player::recent_matches,
+            command::player::search_hero_pool,
+            command::player::search_ward_map
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

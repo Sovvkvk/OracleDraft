@@ -1,8 +1,11 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 const OPENDOTA_SEARCH_URL: &str = "https://api.opendota.com/api/search";
 const OPENDOTA_PLAYER_URL: &str = "https://api.opendota.com/api/players";
 const OPENDOTA_RECENT_MATCHES_PATH: &str = "recentMatches";
+const OPENDOTA_HERO_POOL_PATH: &str = "heroes";
+const OPENDOTA_WARD_MAP_PATH: &str = "wardmap";
 
 #[derive(Deserialize)]
 struct SearchPlayer {
@@ -58,6 +61,24 @@ struct PlayerProfile {
     account_id: Option<i32>,
     personaname: Option<String>,
     avatarfull: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct OneHeroInPool {
+    pub hero_id: i32,
+    pub last_played: i64,
+    pub games: i32,
+    pub win: i32,
+    pub with_games: i32,
+    pub with_win: i32,
+    pub against_games: i32,
+    pub against_win: i32,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct WardMap {
+    pub obs: HashMap<i32, HashMap<i32, i32>>,
+    pub sen: HashMap<i32, HashMap<i32, i32>>,
 }
 
 pub async fn search_personname(name: String) -> Result<Vec<(i32, String)>, String> {
@@ -116,4 +137,34 @@ pub async fn recent_matches(id: i32) -> Result<Vec<GameMatch>, String> {
         .json::<Vec<GameMatch>>()
         .await
         .map_err(|e| format!("failed to parse recent matches: {e}"))
+}
+
+pub async fn search_hero_pool(id: i32) -> Result<Vec<OneHeroInPool>, String> {
+    reqwest::Client::new()
+        .get(format!(
+            "{OPENDOTA_PLAYER_URL}/{id}/{OPENDOTA_HERO_POOL_PATH}"
+        ))
+        .send()
+        .await
+        .map_err(|e| format!("failed to fetch hero pool: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("failed to fetch hero pool: {e}"))?
+        .json::<Vec<OneHeroInPool>>()
+        .await
+        .map_err(|e| format!("failed to parse hero pool: {e}"))
+}
+
+pub async fn search_ward_map(id: i32) -> Result<WardMap, String> {
+    reqwest::Client::new()
+        .get(format!(
+            "{OPENDOTA_PLAYER_URL}/{id}/{OPENDOTA_WARD_MAP_PATH}"
+        ))
+        .send()
+        .await
+        .map_err(|e| format!("failed to fetch ward map: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("failed to fetch ward map: {e}"))?
+        .json::<WardMap>()
+        .await
+        .map_err(|e| format!("failed to parse ward map: {e}"))
 }

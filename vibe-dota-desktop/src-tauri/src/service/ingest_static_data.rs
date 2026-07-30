@@ -3,6 +3,7 @@ use std::{
     fs::File,
     io::{BufReader, BufWriter},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use reqwest::{Client, RequestBuilder};
@@ -12,9 +13,74 @@ use serde_json::Value;
 const HEROES_URL: &str = "https://api.opendota.com/api/heroes";
 const HERO_STATS_URL: &str = "https://api.opendota.com/api/heroStats";
 const BENCHMARKS_URL: &str = "https://api.opendota.com/api/benchmarks";
+const API_REQUEST_TIMEOUT_SECS: u64 = 30;
+
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IngestProgress {
+    pub phase: String,
+    pub completed: usize,
+    pub total: usize,
+    pub message: String,
+}
+
+struct IngestProgressTracker<F>
+where
+    F: FnMut(IngestProgress) + Send,
+{
+    completed: usize,
+    total: usize,
+    emit_progress: F,
+}
+
+impl<F> IngestProgressTracker<F>
+where
+    F: FnMut(IngestProgress) + Send,
+{
+    fn new(total: usize, emit_progress: F) -> Self {
+        Self {
+            completed: 0,
+            total,
+            emit_progress,
+        }
+    }
+
+    fn emit(&mut self, phase: &str, message: impl Into<String>) {
+        (self.emit_progress)(IngestProgress {
+            phase: phase.to_string(),
+            completed: self.completed,
+            total: self.total,
+            message: message.into(),
+        });
+    }
+
+    fn complete_api_file(&mut self, message: impl Into<String>) {
+        self.completed += 1;
+        self.emit("api_cache", message);
+    }
+}
 
 pub async fn run_full_ingest() -> Result<(), String> {
-    fetch_all_to_cache().await?;
+    run_full_ingest_with_progress(|_| {}).await
+}
+
+pub async fn run_full_ingest_with_progress<F>(mut emit_progress: F) -> Result<(), String>
+where
+    F: FnMut(IngestProgress) + Send,
+{
+    emit_progress(IngestProgress {
+        phase: "starting".to_string(),
+        completed: 0,
+        total: 0,
+        message: "Starting static data update...".to_string(),
+    });
+
+    let mut progress = IngestProgressTracker::new(estimated_api_cache_total(), emit_progress);
+
+    progress.emit("api_cache", "Preparing API data cache...");
+    fetch_all_to_cache(&mut progress).await?;
+
+    progress.emit("database", "Writing API data into database...");
 
     let heroes = load_cached_array(&heroes_cache_path(), "heroes cache")?;
     let hero_stats = load_cached_array(&hero_stats_cache_path(), "heroStats cache")?;
@@ -30,25 +96,40 @@ pub async fn run_full_ingest() -> Result<(), String> {
 
     tx.commit().map_err(|e| e.to_string())?;
     clear_static_data_cache()?;
+    progress.emit("complete", "Update completed.");
     Ok(())
 }
 
-async fn fetch_all_to_cache() -> Result<(), String> {
-    let client = Client::new();
+async fn fetch_all_to_cache<F>(progress: &mut IngestProgressTracker<F>) -> Result<(), String>
+where
+    F: FnMut(IngestProgress) + Send,
+{
+    let client = build_http_client()?;
 
+    progress.emit("api_cache", "Fetching heroes.json...");
     ensure_json_cache(client.get(HEROES_URL), &heroes_cache_path(), "heroes").await?;
+    progress.complete_api_file("API data cache ready: heroes.json");
+
+    progress.emit("api_cache", "Fetching hero_stats.json...");
     ensure_json_cache(
         client.get(HERO_STATS_URL),
         &hero_stats_cache_path(),
         "heroStats",
     )
     .await?;
+    progress.complete_api_file("API data cache ready: hero_stats.json");
 
     let heroes = load_cached_array(&heroes_cache_path(), "heroes cache")?;
 
-    for hero in &heroes {
+    for (index, hero) in heroes.iter().enumerate() {
         let hero_id = required_i64(hero, "id")?;
+        let hero_number = index + 1;
+        let hero_total = heroes.len();
 
+        progress.emit(
+            "api_cache",
+            format!("Fetching matchup {hero_number}/{hero_total}..."),
+        );
         ensure_json_cache(
             client.get(format!(
                 "https://api.opendota.com/api/heroes/{hero_id}/matchups"
@@ -57,7 +138,14 @@ async fn fetch_all_to_cache() -> Result<(), String> {
             "hero matchups",
         )
         .await?;
+        progress.complete_api_file(format!(
+            "API data cache ready: matchup {hero_number}/{hero_total}"
+        ));
 
+        progress.emit(
+            "api_cache",
+            format!("Fetching benchmark {hero_number}/{hero_total}..."),
+        );
         ensure_json_cache(
             client
                 .get(BENCHMARKS_URL)
@@ -66,9 +154,38 @@ async fn fetch_all_to_cache() -> Result<(), String> {
             "hero benchmarks",
         )
         .await?;
+        progress.complete_api_file(format!(
+            "API data cache ready: benchmark {hero_number}/{hero_total}"
+        ));
     }
 
     Ok(())
+}
+
+fn build_http_client() -> Result<Client, String> {
+    Client::builder()
+        .timeout(Duration::from_secs(API_REQUEST_TIMEOUT_SECS))
+        .build()
+        .map_err(|e| format!("failed to build API client: {e}"))
+}
+
+fn estimated_api_cache_total() -> usize {
+    2 + 2 * current_database_hero_count().unwrap_or(0)
+}
+
+fn current_database_hero_count() -> Result<usize, String> {
+    let db_path = database_path()?;
+
+    if !db_path.exists() {
+        return Ok(0);
+    }
+
+    let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM heroes", [], |row| row.get(0))
+        .unwrap_or(0);
+
+    Ok(count.max(0) as usize)
 }
 
 fn clear_static_data_cache() -> Result<(), String> {
