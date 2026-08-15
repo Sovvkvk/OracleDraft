@@ -96,8 +96,16 @@ pub fn smoothed_winrate_counter(
     const MATCHUP_PRIOR_STRENGTH: f64 = 200.0;
     const RANK_ADJUSTMENT_WEIGHT: f64 = 0.5;
 
-    let games_played = f64::from(database::get_games_played(hero_a, hero_b)?);
-    let wins_for_a = f64::from(database::get_wins_for_a(hero_a, hero_b)?);
+    let games_played = match database::get_games_played(hero_a, hero_b) {
+        Ok(value) => f64::from(value),
+        Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(0.5),
+        Err(error) => return Err(error),
+    };
+    let wins_for_a = match database::get_wins_for_a(hero_a, hero_b) {
+        Ok(value) => f64::from(value),
+        Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(0.5),
+        Err(error) => return Err(error),
+    };
 
     let hero_a_all_winrate = smoothed_winrate(hero_a, ALL_RANK_BUCKETS)?;
     let hero_b_all_winrate = smoothed_winrate(hero_b, ALL_RANK_BUCKETS)?;
