@@ -1,4 +1,4 @@
-//use crate::service::database::{get_benchmark_value, get_hero_ids};
+use crate::service::database::{get_hero_ids};
 use crate::service::winrate::{self, smoothed_winrate, smoothed_winrate_counter};
 //use std::collections::HashMap;
 
@@ -180,7 +180,11 @@ fn residual_reduced_utility(threat: [f64; 5], residual: [f64; 5]) -> f64 {
         .sum()
 }
 
-fn 
+fn all_residual_reduced_utility(team: [HeroScore; 5]) -> Result<Vec<(i32, f64)>, String> {
+    let ids=get_hero_ids().map_err(|e| e.to_string())?;
+
+
+}
 
 #[cfg(test)]
 mod tests {
