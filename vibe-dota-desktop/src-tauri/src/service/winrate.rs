@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 const MIN_PLAYER_HERO_GAMES: i32 = 15;
 
-pub fn smoothed_winrate(hero_id: i32, rank_bucket: [bool; 8]) -> Result<f64, rusqlite::Error> {
+pub fn smoothed_winrate(hero_id: i32, rank_bucket: &[bool; 8]) -> Result<f64, rusqlite::Error> {
     let pick_counts = database::get_pick_count(hero_id)?;
     let win_counts = database::get_win_count(hero_id)?;
 
@@ -15,7 +15,7 @@ pub fn smoothed_winrate(hero_id: i32, rank_bucket: [bool; 8]) -> Result<f64, rus
 pub fn calculate_smoothed_winrate(
     games: [i32; 8],
     wins: [i32; 8],
-    rank_bucket: [bool; 8],
+    rank_bucket: &[bool; 8],
 ) -> Result<f64, String> {
     const PRIOR_STRENGTH: f64 = 100.0;
 
@@ -68,7 +68,7 @@ pub fn all_smoothed_winrate(rank_bucket: [bool; 8]) -> Result<HashMap<i32, f64>,
     let mut result = HashMap::new();
 
     for id in ids {
-        result.insert(id, smoothed_winrate(id, rank_bucket)?);
+        result.insert(id, smoothed_winrate(id, &rank_bucket)?);
     }
 
     Ok(result)
@@ -89,7 +89,7 @@ pub fn sorted_smoothed_winrate(rank_bucket: [bool; 8]) -> Result<Vec<(i32, f64)>
 pub fn smoothed_winrate_counter(
     hero_a: i32,
     hero_b: i32,
-    rank_bucket: [bool; 8],
+    rank_bucket: &[bool; 8],
 ) -> Result<f64, rusqlite::Error> {
     const ALL_RANK_BUCKETS: [bool; 8] = [true; 8];
     const HERO_STRENGTH_WEIGHT: f64 = 0.5;
@@ -107,8 +107,8 @@ pub fn smoothed_winrate_counter(
         Err(error) => return Err(error),
     };
 
-    let hero_a_all_winrate = smoothed_winrate(hero_a, ALL_RANK_BUCKETS)?;
-    let hero_b_all_winrate = smoothed_winrate(hero_b, ALL_RANK_BUCKETS)?;
+    let hero_a_all_winrate = smoothed_winrate(hero_a, &ALL_RANK_BUCKETS)?;
+    let hero_b_all_winrate = smoothed_winrate(hero_b, &ALL_RANK_BUCKETS)?;
 
     let prior_winrate =
         sigmoid(HERO_STRENGTH_WEIGHT * (logit(hero_a_all_winrate) - logit(hero_b_all_winrate)));
@@ -139,7 +139,7 @@ pub fn sorted_smoothed_winrate_counter(
     let mut result = Vec::new();
 
     for hero in heroes {
-        match smoothed_winrate_counter(hero_id, hero, rank_bucket) {
+        match smoothed_winrate_counter(hero_id, hero, &rank_bucket) {
             Ok(winrate) => result.push((hero, winrate)),
             Err(_) => continue,
         }
@@ -185,7 +185,7 @@ pub fn player_hero_winrate(hero_id: i32, games: i32, win: i32, rank: i32) -> Res
     rank_bucket[rank as usize] = true;
 
     let hero_rank_winrate =
-        smoothed_winrate(hero_id, rank_bucket).map_err(|error| error.to_string())?;
+        smoothed_winrate(hero_id, &rank_bucket).map_err(|error| error.to_string())?;
 
     Ok((f64::from(win) + PLAYER_PRIOR_STRENGTH * hero_rank_winrate)
         / (f64::from(games) + PLAYER_PRIOR_STRENGTH))

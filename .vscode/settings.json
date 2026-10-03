@@ -1,5 +1,4 @@
 {
-    "python.REPL.enableREPLSmartSend": false,
     "rust-analyzer.trace.server": "verbose",
     "rust-analyzer.linkedProjects": [
         "vibe-dota-desktop/src-tauri/Cargo.toml"

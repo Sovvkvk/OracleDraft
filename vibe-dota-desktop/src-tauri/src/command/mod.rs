@@ -5,3 +5,5 @@ pub mod calculation;
 pub mod database;
 
 pub mod player;
+
+pub mod bp_recommendation;

@@ -6,7 +6,13 @@ import {
   useState,
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
+import {
+  HERO_SELECTED_EVENT,
+  type HeroSelectedPayload,
+  type SelectedHero,
+} from "../hero_picker/hero_picker_events";
 
 type RankProps = {
   onBack: () => void;
@@ -36,8 +42,12 @@ type GameMatch = {
   match_id: number;
 };
 
+type PlayerTeam = "radiant" | "dire";
+
 type PlayerSlotState = {
   slotNumber: number;
+  team: PlayerTeam;
+  selectedHero: SelectedHero | null;
   query: string;
   searchResults: PlayerSearchResult[];
   selectedPlayer: PlayerProfile | null;
@@ -49,6 +59,12 @@ type PlayerSlotState = {
 
 type HeroContextMenu = {
   heroId: number;
+  x: number;
+  y: number;
+};
+
+type SelectedHeroContextMenu = {
+  slotNumber: number;
   x: number;
   y: number;
 };
@@ -71,6 +87,14 @@ type PlayerSlotProps = {
     result: PlayerSearchResult,
   ) => Promise<void>;
   onOpenDetail: (player: PlayerProfile) => Promise<void>;
+  onOpenHeroPicker: (
+    slotNumber: number,
+    event: ReactMouseEvent<HTMLButtonElement>,
+  ) => Promise<void>;
+  onOpenSelectedHeroContextMenu: (
+    slotNumber: number,
+    event: ReactMouseEvent<HTMLButtonElement>,
+  ) => void;
   onClear: (slotNumber: number) => void;
 };
 
@@ -85,9 +109,17 @@ type RankBucket = [
   boolean,
 ];
 
+type BpPoolSession = {
+  poolId: string;
+  rankBucket: RankBucket;
+  pending: Promise<void>;
+};
+
 function createInitialPlayerSlot(slotNumber: number): PlayerSlotState {
   return {
     slotNumber,
+    team: slotNumber <= 5 ? "radiant" : "dire",
+    selectedHero: null,
     query: "",
     searchResults: [],
     selectedPlayer: null,
@@ -130,6 +162,8 @@ function PlayerSlot({
   onSearch,
   onSelectResult,
   onOpenDetail,
+  onOpenHeroPicker,
+  onOpenSelectedHeroContextMenu,
   onClear,
 }: PlayerSlotProps) {
   const selectedPlayer = slot.selectedPlayer;
@@ -145,7 +179,7 @@ function PlayerSlot({
   }
 
   return (
-    <div className="rank-player-slot">
+    <div className="rank-player-slot" data-team={slot.team}>
       <div className="rank-player-panel">
         {selectedPlayer ? (
           <div className="rank-selected-player-card">
@@ -241,6 +275,36 @@ function PlayerSlot({
           <span>Avatar</span>
         )}
       </div>
+
+      <button
+        className={`rank-player-hero-button${slot.selectedHero ? " has-hero" : ""}`}
+        type="button"
+        aria-label={`player ${slot.slotNumber} hero`}
+        title={
+          slot.selectedHero
+            ? `${slot.selectedHero.localizedName} | click to change`
+            : `Select player ${slot.slotNumber} hero`
+        }
+        onClick={(event) => void onOpenHeroPicker(slot.slotNumber, event)}
+        onContextMenu={(event) => {
+          if (slot.selectedHero) {
+            onOpenSelectedHeroContextMenu(slot.slotNumber, event);
+          }
+        }}
+      >
+        {slot.selectedHero ? (
+          <>
+            <span className="rank-player-hero-name">
+              {slot.selectedHero.localizedName}
+            </span>
+            <span className="rank-player-hero-id">
+              H{slot.selectedHero.heroId}
+            </span>
+          </>
+        ) : (
+          "Hero"
+        )}
+      </button>
     </div>
   );
 }
@@ -248,9 +312,12 @@ function PlayerSlot({
 function Rank({ onBack }: RankProps) {
   const rankBucketMenuRef = useRef<HTMLDivElement>(null);
   const heroContextMenuRef = useRef<HTMLDivElement>(null);
+  const selectedHeroContextMenuRef = useRef<HTMLDivElement>(null);
   const [rankBucketMenuOpen, setRankBucketMenuOpen] = useState(false);
   const [heroContextMenu, setHeroContextMenu] =
     useState<HeroContextMenu | null>(null);
+  const [selectedHeroContextMenu, setSelectedHeroContextMenu] =
+    useState<SelectedHeroContextMenu | null>(null);
   const [rank_bucket, setRankBucket] = useState<RankBucket>([
     false,
     false,
@@ -258,15 +325,146 @@ function Rank({ onBack }: RankProps) {
     false,
     false,
     false,
-    false,
+    true,
     false,
   ]);
+  const initialRankBucketRef = useRef(rank_bucket);
+  const bpPoolSessionRef = useRef<BpPoolSession | null>(null);
+  const [bpPoolError, setBpPoolError] = useState("");
   const [playerSlots, setPlayerSlots] = useState<PlayerSlotState[]>(
     createInitialPlayerSlots,
   );
   const [heroes, setHeroes] = useState<HeroInfo[]>([]);
   const [heroLoadError, setHeroLoadError] = useState("");
   const [counterWindowError, setCounterWindowError] = useState("");
+  const [heroPickerWindowError, setHeroPickerWindowError] = useState("");
+
+  useEffect(() => {
+    const unlistenPromise = listen<HeroSelectedPayload>(
+      HERO_SELECTED_EVENT,
+      (event) => {
+        const { slotNumber, hero } = event.payload;
+
+        if (slotNumber < 1 || slotNumber > 10) {
+          return;
+        }
+
+        const session = bpPoolSessionRef.current;
+
+        if (!session) {
+          setBpPoolError("BP pool is not initialized.");
+          return;
+        }
+
+        const team: PlayerTeam = slotNumber <= 5 ? "radiant" : "dire";
+        const position = (slotNumber - 1) % 5;
+        session.pending = session.pending
+          .catch(() => undefined)
+          .then(() =>
+            invoke<void>("select_bp_pool_hero", {
+              poolId: session.poolId,
+              heroId: hero.heroId,
+              team,
+              position,
+            }),
+          );
+
+        void session.pending.then(
+          () => {
+            if (bpPoolSessionRef.current !== session) {
+              return;
+            }
+
+            setPlayerSlots((current) =>
+              current.map((slot) =>
+                slot.slotNumber === slotNumber
+                  ? { ...slot, selectedHero: hero }
+                  : slot,
+              ),
+            );
+            setBpPoolError("");
+          },
+          (error) => {
+            if (bpPoolSessionRef.current === session) {
+              setBpPoolError(`Failed to select hero: ${getErrorMessage(error)}`);
+            }
+          },
+        );
+      },
+    );
+
+    return () => {
+      void unlistenPromise.then((unlisten) => unlisten());
+    };
+  }, []);
+
+  useEffect(() => {
+    const poolId = window.crypto.randomUUID();
+    const rankBucket = initialRankBucketRef.current;
+    const session: BpPoolSession = {
+      poolId,
+      rankBucket,
+      pending: invoke<void>("create_bp_pool", { poolId, rankBucket }),
+    };
+    bpPoolSessionRef.current = session;
+
+    void session.pending.catch((error) => {
+      if (bpPoolSessionRef.current === session) {
+        setBpPoolError(getErrorMessage(error));
+      }
+    });
+
+    return () => {
+      bpPoolSessionRef.current = null;
+      void session.pending
+        .catch(() => undefined)
+        .then(() => invoke<void>("remove_bp_pool", { poolId }))
+        .catch((error) => {
+          console.error("Failed to release BP pool:", error);
+        });
+    };
+  }, []);
+
+  useEffect(() => {
+    const session = bpPoolSessionRef.current;
+
+    if (!session || session.rankBucket === rank_bucket) {
+      return;
+    }
+
+    session.rankBucket = rank_bucket;
+    // Keep resets after creation and in the same order as checkbox changes.
+    session.pending = session.pending
+      .catch(() => undefined)
+      .then(() =>
+        invoke<void>("reset_bp_pool", {
+          poolId: session.poolId,
+          rankBucket: rank_bucket,
+        }),
+      );
+
+    void session.pending.then(
+      () => {
+        if (
+          bpPoolSessionRef.current === session &&
+          session.rankBucket === rank_bucket
+        ) {
+          setPlayerSlots((current) =>
+            current.map((slot) => ({ ...slot, selectedHero: null })),
+          );
+          setBpPoolError("");
+        }
+      },
+      (error) => {
+        if (
+          bpPoolSessionRef.current === session &&
+          session.rankBucket === rank_bucket
+        ) {
+          setBpPoolError(getErrorMessage(error));
+        }
+      },
+    );
+  }, [rank_bucket]);
 
   useEffect(() => {
     let isActive = true;
@@ -334,6 +532,34 @@ function Rank({ onBack }: RankProps) {
     };
   }, [heroContextMenu]);
 
+  useEffect(() => {
+    if (!selectedHeroContextMenu) {
+      return;
+    }
+
+    function closeSelectedHeroContextMenu(event: MouseEvent) {
+      if (!selectedHeroContextMenuRef.current?.contains(event.target as Node)) {
+        setSelectedHeroContextMenu(null);
+      }
+    }
+
+    function closeSelectedHeroContextMenuOnEscape(event: KeyboardEvent) {
+      if (event.key === "Escape") {
+        setSelectedHeroContextMenu(null);
+      }
+    }
+
+    document.addEventListener("mousedown", closeSelectedHeroContextMenu);
+    document.addEventListener("keydown", closeSelectedHeroContextMenuOnEscape);
+    return () => {
+      document.removeEventListener("mousedown", closeSelectedHeroContextMenu);
+      document.removeEventListener(
+        "keydown",
+        closeSelectedHeroContextMenuOnEscape,
+      );
+    };
+  }, [selectedHeroContextMenu]);
+
   function toggleRankBucket(index: number) {
     setRankBucket((current) => {
       const next = [...current] as RankBucket;
@@ -342,16 +568,111 @@ function Rank({ onBack }: RankProps) {
     });
   }
 
+  function clearAllPickedHeroes() {
+    setSelectedHeroContextMenu(null);
+    const session = bpPoolSessionRef.current;
+
+    if (!session) {
+      setBpPoolError("BP pool is not initialized.");
+      return;
+    }
+
+    session.pending = session.pending
+      .catch(() => undefined)
+      .then(() =>
+        invoke<void>("reset_bp_pool", {
+          poolId: session.poolId,
+          rankBucket: rank_bucket,
+        }),
+      );
+
+    void session.pending.then(
+      () => {
+        if (bpPoolSessionRef.current !== session) {
+          return;
+        }
+
+        setPlayerSlots((current) =>
+          current.map((slot) => ({ ...slot, selectedHero: null })),
+        );
+        setBpPoolError("");
+      },
+      (error) => {
+        if (bpPoolSessionRef.current === session) {
+          setBpPoolError(`Failed to clear heroes: ${getErrorMessage(error)}`);
+        }
+      },
+    );
+  }
+
   function openHeroContextMenu(
     hero: HeroInfo,
     event: ReactMouseEvent<HTMLButtonElement>,
   ) {
     event.preventDefault();
+    setSelectedHeroContextMenu(null);
     setHeroContextMenu({
       heroId: hero.heroId,
       x: Math.min(event.clientX, window.innerWidth - 132),
       y: Math.min(event.clientY, window.innerHeight - 58),
     });
+  }
+
+  function openSelectedHeroContextMenu(
+    slotNumber: number,
+    event: ReactMouseEvent<HTMLButtonElement>,
+  ) {
+    event.preventDefault();
+    setHeroContextMenu(null);
+    setSelectedHeroContextMenu({
+      slotNumber,
+      x: Math.min(event.clientX, window.innerWidth - 132),
+      y: Math.min(event.clientY, window.innerHeight - 58),
+    });
+  }
+
+  function unpickSelectedHero(slotNumber: number) {
+    setSelectedHeroContextMenu(null);
+    const session = bpPoolSessionRef.current;
+
+    if (!session) {
+      setBpPoolError("BP pool is not initialized.");
+      return;
+    }
+
+    const team: PlayerTeam = slotNumber <= 5 ? "radiant" : "dire";
+    const position = (slotNumber - 1) % 5;
+    session.pending = session.pending
+      .catch(() => undefined)
+      .then(() =>
+        invoke<void>("unpick_bp_pool_hero", {
+          poolId: session.poolId,
+          team,
+          position,
+        }),
+      );
+
+    void session.pending.then(
+      () => {
+        if (bpPoolSessionRef.current !== session) {
+          return;
+        }
+
+        setPlayerSlots((current) =>
+          current.map((slot) =>
+            slot.slotNumber === slotNumber
+              ? { ...slot, selectedHero: null }
+              : slot,
+          ),
+        );
+        setBpPoolError("");
+      },
+      (error) => {
+        if (bpPoolSessionRef.current === session) {
+          setBpPoolError(`Failed to unpick hero: ${getErrorMessage(error)}`);
+        }
+      },
+    );
   }
 
   function toggleHeroBan(heroId: number) {
@@ -513,6 +834,94 @@ function Rank({ onBack }: RankProps) {
     });
   }
 
+  async function openHeroPickerWindow(
+    slotNumber: number,
+    event: ReactMouseEvent<HTMLButtonElement>,
+  ) {
+    // Capture pointer and element geometry before the first await. React only
+    // guarantees currentTarget while the click handler is executing.
+    const buttonBounds = event.currentTarget.getBoundingClientRect();
+    const windowOffsetX = event.screenX - event.clientX;
+    const windowOffsetY = event.screenY - event.clientY;
+    const session = bpPoolSessionRef.current;
+
+    if (!session) {
+      setHeroPickerWindowError("BP pool is not initialized.");
+      return;
+    }
+
+    try {
+      await session.pending;
+    } catch (error) {
+      setHeroPickerWindowError(getErrorMessage(error));
+      return;
+    }
+
+    const team: PlayerTeam = slotNumber <= 5 ? "radiant" : "dire";
+    const position = (slotNumber - 1) % 5;
+    const screenWithOffsets = window.screen as Screen & {
+      availLeft?: number;
+      availTop?: number;
+    };
+    const availableLeft = screenWithOffsets.availLeft ?? 0;
+    const availableTop = screenWithOffsets.availTop ?? 0;
+    const pickerWidth = 620;
+    const pickerHeight = 520;
+    const buttonLeft = windowOffsetX + buttonBounds.left;
+    const buttonRight = windowOffsetX + buttonBounds.right;
+    const buttonTop = windowOffsetY + buttonBounds.top;
+    const preferredX = slotNumber <= 5
+      ? buttonRight + 12
+      : buttonLeft - pickerWidth - 12;
+    const x = Math.max(
+      availableLeft,
+      Math.min(
+        preferredX,
+        availableLeft + window.screen.availWidth - pickerWidth,
+      ),
+    );
+    const y = Math.max(
+      availableTop,
+      Math.min(
+        buttonTop,
+        availableTop + window.screen.availHeight - pickerHeight,
+      ),
+    );
+    const label = `hero-picker-${slotNumber}`;
+    const existingWindow = await WebviewWindow.getByLabel(label);
+
+    if (existingWindow) {
+      await existingWindow.show();
+      await existingWindow.setFocus();
+      return;
+    }
+
+    setHeroPickerWindowError("");
+    const pickerParams = new URLSearchParams({
+      view: "hero-picker",
+      slotNumber: String(slotNumber),
+      poolId: session.poolId,
+      team,
+      position: String(position),
+    });
+    const heroPickerWindow = new WebviewWindow(label, {
+      url: `/?${pickerParams.toString()}`,
+      title: `Select Hero - Player ${slotNumber}`,
+      width: pickerWidth,
+      height: pickerHeight,
+      minWidth: 460,
+      minHeight: 380,
+      x: Math.round(x),
+      y: Math.round(y),
+      resizable: true,
+      focus: true,
+    });
+
+    heroPickerWindow.once("tauri://error", (event) => {
+      setHeroPickerWindowError(String(event.payload));
+    });
+  }
+
   async function openCounterWindow(hero: HeroInfo) {
     const label = `counter-${hero.heroId}`;
     const existingWindow = await WebviewWindow.getByLabel(label);
@@ -565,7 +974,7 @@ function Rank({ onBack }: RankProps) {
 
         {rankBucketMenuOpen && (
           <div className="rank-bucket-menu" id="rank-bucket-menu">
-            {rank_bucket.map((checked, index) => (
+            {rank_bucket.slice(0, 7).map((checked, index) => (
               <label className="rank-bucket-option" key={index + 1}>
                 <input
                   type="checkbox"
@@ -577,6 +986,13 @@ function Rank({ onBack }: RankProps) {
             ))}
           </div>
         )}
+        <button
+          className="rank-clear-button"
+          type="button"
+          onClick={clearAllPickedHeroes}
+        >
+          Clear
+        </button>
       </div>
 
       <h1>This is the Rank page</h1>
@@ -594,6 +1010,8 @@ function Rank({ onBack }: RankProps) {
                 onSearch={searchPlayerSlot}
                 onSelectResult={selectPlayerSearchResult}
                 onOpenDetail={openPlayerDetailWindow}
+                onOpenHeroPicker={openHeroPickerWindow}
+                onOpenSelectedHeroContextMenu={openSelectedHeroContextMenu}
                 onClear={clearPlayerSlot}
               />
             ))}
@@ -613,6 +1031,14 @@ function Rank({ onBack }: RankProps) {
           ))}
         </div>
         {heroLoadError && <p>Failed to load heroes: {heroLoadError}</p>}
+        {bpPoolError && (
+          <p role="alert">Failed to synchronize BP pool: {bpPoolError}</p>
+        )}
+        {heroPickerWindowError && (
+          <p role="alert">
+            Failed to open Hero Picker: {heroPickerWindowError}
+          </p>
+        )}
         {counterWindowError && <p>Failed to open Counter: {counterWindowError}</p>}
       </div>
       {heroContextMenu && contextMenuHero && (
@@ -626,6 +1052,25 @@ function Rank({ onBack }: RankProps) {
             onClick={() => toggleHeroBan(contextMenuHero.heroId)}
           >
             {contextMenuHero.ban ? "Unban" : "Ban"}
+          </button>
+        </div>
+      )}
+      {selectedHeroContextMenu && (
+        <div
+          className="rank-hero-context-menu"
+          ref={selectedHeroContextMenuRef}
+          style={{
+            left: selectedHeroContextMenu.x,
+            top: selectedHeroContextMenu.y,
+          }}
+        >
+          <button
+            type="button"
+            onClick={() =>
+              unpickSelectedHero(selectedHeroContextMenu.slotNumber)
+            }
+          >
+            Unpick
           </button>
         </div>
       )}

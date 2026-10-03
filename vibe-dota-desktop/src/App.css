@@ -130,6 +130,16 @@ button {
   font-weight: 700;
 }
 
+.rank-clear-button {
+  width: 112px;
+  min-height: 34px;
+  margin-top: 6px;
+  padding: 6px 10px;
+  display: block;
+  font-size: 0.76rem;
+  font-weight: 700;
+}
+
 .rank-bucket-menu {
   width: 112px;
   margin-top: 6px;
@@ -167,18 +177,20 @@ button {
 }
 
 .rank-top-row {
+  width: calc(100% - 32px);
   display: flex;
-  justify-content: center;
-  gap: 468px;
-  margin: 20px 0;
+  justify-content: space-between;
+  gap: 120px;
+  margin: 20px 16px;
   flex-wrap: nowrap;
   align-items: flex-start;
+  box-sizing: border-box;
 }
 
 .rank-player-column {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 22px;
 }
 
 .rank-player-slot {
@@ -186,7 +198,7 @@ button {
   flex-direction: row;
   align-items: center;
   justify-content: flex-start;
-  gap: 8px;
+  gap: 6px;
   position: relative;
 }
 
@@ -196,8 +208,8 @@ button {
 
 .rank-player-panel {
   position: relative;
-  width: 230px;
-  min-height: 56px;
+  width: 194px;
+  min-height: 48px;
   text-align: left;
 }
 
@@ -208,19 +220,19 @@ button {
 }
 
 .rank-player-search-input {
-  width: 132px;
-  min-height: 38px;
-  padding: 0.5em 0.65em;
+  width: 116px;
+  min-height: 34px;
+  padding: 0.4em 0.55em;
   box-sizing: border-box;
-  font-size: 0.86rem;
+  font-size: 0.78rem;
 }
 
 .rank-player-search-button {
-  width: 86px;
-  min-height: 38px;
-  padding: 0.5em 0.7em;
+  width: 72px;
+  min-height: 34px;
+  padding: 0.4em 0.45em;
   box-sizing: border-box;
-  font-size: 0.78rem;
+  font-size: 0.7rem;
   font-weight: 800;
 }
 
@@ -234,7 +246,7 @@ button {
   top: calc(100% + 6px);
   left: 0;
   z-index: 80;
-  width: 230px;
+  width: 194px;
   max-height: 290px;
   padding: 6px;
   border: 1px solid #9aa4b2;
@@ -250,7 +262,7 @@ button {
 
 .rank-player-result {
   width: 100%;
-  min-height: 44px;
+  min-height: 40px;
   padding: 4px 6px;
   border: 1px solid transparent;
   border-radius: 6px;
@@ -269,8 +281,8 @@ button {
 }
 
 .rank-player-result-avatar {
-  width: 34px;
-  height: 34px;
+  width: 30px;
+  height: 30px;
   border-radius: 6px;
   display: flex;
   align-items: center;
@@ -297,20 +309,20 @@ button {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 0.82rem;
+  font-size: 0.76rem;
   font-weight: 800;
   color: #111827;
 }
 
 .rank-selected-player-card {
-  min-height: 56px;
-  padding: 8px;
+  min-height: 48px;
+  padding: 6px;
   border: 1px solid #9aa4b2;
   border-radius: 8px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 5px;
   box-sizing: border-box;
   background-color: rgba(255, 255, 255, 0.52);
 }
@@ -330,14 +342,14 @@ button {
 }
 
 .rank-selected-player-name {
-  font-size: 0.86rem;
+  font-size: 0.78rem;
   font-weight: 800;
   line-height: 1.2;
   color: #111827;
 }
 
 .rank-selected-player-id {
-  font-size: 0.72rem;
+  font-size: 0.66rem;
   font-weight: 700;
   line-height: 1.2;
   color: #374151;
@@ -346,16 +358,16 @@ button {
 .rank-selected-player-actions {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 3px;
   flex: 0 0 auto;
 }
 
 .rank-player-detail-button,
 .rank-player-clear-button {
-  padding: 5px 7px;
+  padding: 4px 5px;
   border-radius: 6px;
   box-shadow: none;
-  font-size: 0.68rem;
+  font-size: 0.62rem;
   font-weight: 800;
 }
 
@@ -381,14 +393,14 @@ button {
 }
 
 .rank-avatar-slot {
-  width: 56px;
-  height: 56px;
+  width: 48px;
+  height: 48px;
   border: 1px dashed #9aa4b2;
   border-radius: 10px;
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 0.75rem;
+  font-size: 0.68rem;
   color: #6b7280;
   background-color: rgba(255, 255, 255, 0.45);
   overflow: hidden;
@@ -397,6 +409,181 @@ button {
 .rank-avatar-slot.has-avatar {
   border-style: solid;
   border-color: #9aa4b2;
+}
+
+.rank-player-hero-button {
+  width: 72px;
+  height: 72px;
+  padding: 0;
+  border: 1px dashed #9aa4b2;
+  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  box-sizing: border-box;
+  box-shadow: none;
+  font-size: 0.8rem;
+  font-weight: 800;
+  color: #6b7280;
+  background-color: rgba(255, 255, 255, 0.45);
+  overflow: hidden;
+}
+
+.rank-player-hero-button:hover {
+  border-color: #396cd8;
+  background-color: rgba(57, 108, 216, 0.12);
+}
+
+.rank-player-hero-button.has-hero {
+  border-style: solid;
+  border-color: #396cd8;
+}
+
+.rank-player-hero-name,
+.rank-player-hero-id {
+  max-width: calc(100% - 8px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rank-player-hero-name {
+  font-size: 0.72rem;
+  color: #111827;
+}
+
+.rank-player-hero-id {
+  margin-top: 3px;
+  font-size: 0.62rem;
+  color: #374151;
+}
+
+.hero-picker-page {
+  min-height: 100vh;
+  padding: 16px;
+  box-sizing: border-box;
+}
+
+.hero-picker-header {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  padding-bottom: 12px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  background-color: #f6f6f6;
+}
+
+.hero-picker-search {
+  width: min(260px, 70vw);
+  min-height: 38px;
+  box-sizing: border-box;
+}
+
+.hero-picker-count {
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: #374151;
+}
+
+.hero-picker-mode-control {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.hero-picker-mode-label {
+  font-size: 0.72rem;
+  font-weight: 800;
+  color: #9aa4b2;
+  transition: color 0.2s;
+}
+
+.hero-picker-mode-label.is-active {
+  color: #1d4ed8;
+}
+
+.hero-picker-mode-switch {
+  position: relative;
+  width: 48px;
+  height: 26px;
+  min-width: 48px;
+  min-height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  flex: 0 0 auto;
+  box-shadow: none;
+  background-color: #9aa4b2;
+  transition: background-color 0.2s;
+}
+
+.hero-picker-mode-thumb {
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background-color: #ffffff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+  transition: transform 0.2s;
+}
+
+.hero-picker-mode-switch.is-utility {
+  background-color: #396cd8;
+}
+
+.hero-picker-mode-switch.is-utility .hero-picker-mode-thumb {
+  transform: translateX(22px);
+}
+
+.hero-picker-status {
+  margin: 8px 0 14px;
+  text-align: left;
+  font-size: 0.85rem;
+  font-weight: 700;
+  color: #374151;
+}
+
+.hero-picker-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.hero-picker-option {
+  min-width: 0;
+  min-height: 64px;
+  padding: 7px;
+  border: 1px dashed #9aa4b2;
+  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  box-shadow: none;
+}
+
+.hero-picker-option-name {
+  width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.78rem;
+  font-weight: 800;
+}
+
+.hero-picker-option-id {
+  margin-top: 3px;
+  font-size: 0.65rem;
+  font-weight: 700;
+  color: #374151;
 }
 
 .rank-section-title {
@@ -894,6 +1081,10 @@ button {
 }
 
 @media (max-width: 600px) {
+  .hero-picker-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+
   .rank-hero-grid {
     grid-template-columns: repeat(5, minmax(0, 1fr));
   }
@@ -980,6 +1171,49 @@ button {
 
   .rank-player-error {
     color: #fca5a5;
+  }
+
+  .rank-player-hero-button {
+    border-color: #6b7280;
+    color: #d1d5db;
+    background-color: rgba(15, 15, 15, 0.45);
+  }
+
+  .rank-player-hero-button:hover {
+    border-color: #60a5fa;
+    background-color: rgba(37, 99, 235, 0.22);
+  }
+
+  .rank-player-hero-name {
+    color: #ffffff;
+  }
+
+  .rank-player-hero-id,
+  .hero-picker-count,
+  .hero-picker-status,
+  .hero-picker-option-id {
+    color: #d1d5db;
+  }
+
+  .hero-picker-header {
+    background-color: #2f2f2f;
+  }
+
+  .hero-picker-mode-label {
+    color: #6b7280;
+  }
+
+  .hero-picker-mode-label.is-active {
+    color: #bfdbfe;
+  }
+
+  .hero-picker-mode-switch.is-utility {
+    background-color: #3b82f6;
+  }
+
+  .hero-picker-option {
+    border-color: #6b7280;
+    background-color: rgba(15, 15, 15, 0.45);
   }
 
   .rank-hero-name {
