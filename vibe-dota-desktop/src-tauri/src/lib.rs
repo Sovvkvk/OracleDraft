@@ -10,6 +10,8 @@ pub fn run() {
             command::bp_recommendation::create_bp_pool,
             command::bp_recommendation::reset_bp_pool,
             command::bp_recommendation::select_bp_pool_hero,
+            command::bp_recommendation::add_bp_pool_player,
+            command::bp_recommendation::remove_bp_pool_player,
             command::bp_recommendation::get_bp_pool_sorted_choices,
             command::bp_recommendation::unpick_bp_pool_hero,
             command::bp_recommendation::remove_bp_pool,

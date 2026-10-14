@@ -13,6 +13,14 @@ import {
 const MAIN_WINDOW_LABEL = "main";
 type PickerMode = "default" | "utility";
 
+type PlayerPoolSelection = [boolean, boolean, boolean];
+
+const PLAYER_POOL_OPTIONS = [
+  { label: "self_pool", index: 0 },
+  { label: "ally_pool", index: 1 },
+  { label: "enemy_pool", index: 2 },
+] as const;
+
 function getErrorMessage(error: unknown) {
   return error instanceof Error ? error.message : String(error);
 }
@@ -24,6 +32,8 @@ function HeroPicker() {
     [],
   );
   const [mode, setMode] = useState<PickerMode>("utility");
+  const [poolSelection, setPoolSelection] =
+    useState<PlayerPoolSelection>([true, true, true]);
   const [query, setQuery] = useState("");
   const [status, setStatus] = useState("Loading heroes...");
 
@@ -32,6 +42,7 @@ function HeroPicker() {
   const poolId = params.get("poolId") ?? "";
   const team = params.get("team") ?? "";
   const position = Number(params.get("position"));
+  const playerId = Number(params.get("playerId"));
 
   useEffect(() => {
     searchInputRef.current?.focus();
@@ -75,7 +86,9 @@ function HeroPicker() {
       (team !== "radiant" && team !== "dire") ||
       !Number.isInteger(position) ||
       position < 0 ||
-      position > 4
+      position > 4 ||
+      !Number.isInteger(playerId) ||
+      playerId < 0
     ) {
       setSortedChoices([]);
       setStatus("Invalid BP pool parameters.");
@@ -87,6 +100,8 @@ function HeroPicker() {
       poolId,
       team,
       position,
+      playerId,
+      mode: poolSelection,
     })
       .then((choices) => {
         if (isActive) {
@@ -104,7 +119,7 @@ function HeroPicker() {
     return () => {
       isActive = false;
     };
-  }, [mode, poolId, position, team]);
+  }, [mode, playerId, poolId, position, poolSelection, team]);
 
   const options = useMemo<HeroPickerOption[]>(() => {
     if (mode === "default") {
@@ -151,6 +166,14 @@ function HeroPicker() {
     }
   }
 
+  function togglePoolSelection(index: 0 | 1 | 2) {
+    setPoolSelection((current) => {
+      const next = [...current] as PlayerPoolSelection;
+      next[index] = !next[index];
+      return next;
+    });
+  }
+
   return (
     <main className="hero-picker-page">
       <header className="hero-picker-header">
@@ -190,6 +213,20 @@ function HeroPicker() {
             Mode 2
           </span>
         </div>
+        {mode === "utility" && (
+          <div className="hero-picker-pool-control">
+            {PLAYER_POOL_OPTIONS.map(({ label, index }) => (
+                <label className="hero-picker-pool-option" key={label}>
+                  <input
+                    type="checkbox"
+                    checked={poolSelection[index]}
+                    onChange={() => togglePoolSelection(index)}
+                  />
+                  <span>{label}</span>
+                </label>
+            ))}
+          </div>
+        )}
       </header>
 
       {status && <p className="hero-picker-status">{status}</p>}

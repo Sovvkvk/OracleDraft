@@ -473,12 +473,14 @@ button {
   padding-bottom: 12px;
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 12px;
   background-color: #f6f6f6;
 }
 
 .hero-picker-search {
-  width: min(260px, 70vw);
+  width: min(260px, 100%);
+  flex: 1 1 190px;
   min-height: 38px;
   box-sizing: border-box;
 }
@@ -540,6 +542,35 @@ button {
 
 .hero-picker-mode-switch.is-utility .hero-picker-mode-thumb {
   transform: translateX(22px);
+}
+
+.hero-picker-pool-control {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid #c4cad3;
+}
+
+.hero-picker-pool-option {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 0.7rem;
+  font-weight: 800;
+  color: #374151;
+  white-space: nowrap;
+}
+
+.hero-picker-pool-option input {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  padding: 0;
+  box-shadow: none;
+  accent-color: #396cd8;
 }
 
 .hero-picker-status {
@@ -1209,6 +1240,14 @@ button {
 
   .hero-picker-mode-switch.is-utility {
     background-color: #3b82f6;
+  }
+
+  .hero-picker-pool-control {
+    border-top-color: #6b7280;
+  }
+
+  .hero-picker-pool-option {
+    color: #d1d5db;
   }
 
   .hero-picker-option {

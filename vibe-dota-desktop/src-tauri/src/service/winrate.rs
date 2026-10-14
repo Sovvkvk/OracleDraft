@@ -4,12 +4,47 @@ use std::collections::HashMap;
 
 const MIN_PLAYER_HERO_GAMES: i32 = 15;
 
+pub fn raw_winrate(hero_id:&i32, rank_bucket: &[bool; 8])->Result<f64, rusqlite::Error>{
+
+    let mut i=0;
+    let mut total_pick=0;
+    let mut total_win=0;
+
+    for pick_counts in database::get_pick_count(*hero_id)?{
+        if rank_bucket[i]{
+            total_pick+=pick_counts;
+        }
+        i+=1;
+    }
+
+    i=0;
+
+    for win_counts in database::get_win_count(*hero_id)?{
+        if rank_bucket[i]{
+            total_win+=win_counts;
+        }
+        i+=1
+    }
+
+    Ok(total_win as f64/ total_pick as f64)
+}
+
 pub fn smoothed_winrate(hero_id: i32, rank_bucket: &[bool; 8]) -> Result<f64, rusqlite::Error> {
     let pick_counts = database::get_pick_count(hero_id)?;
     let win_counts = database::get_win_count(hero_id)?;
 
     calculate_smoothed_winrate(pick_counts, win_counts, rank_bucket)
         .map_err(|_| rusqlite::Error::InvalidQuery)
+}
+
+pub fn calculate_smoothed_winrate_meta(games: i32, wins: i32) -> f64 {
+    const PRIOR_STRENGTH: f64 = 100.0;
+
+    smooth_winrate(f64::from(games), f64::from(wins), 0.5, PRIOR_STRENGTH)
+}
+
+fn smooth_winrate(games: f64, wins: f64, prior_winrate: f64, prior_strength: f64) -> f64 {
+    (wins + prior_strength * prior_winrate) / (games + prior_strength)
 }
 
 pub fn calculate_smoothed_winrate(
@@ -58,8 +93,12 @@ pub fn calculate_smoothed_winrate(
         0.5
     };
 
-    Ok((selected_wins as f64 + PRIOR_STRENGTH * prior_winrate)
-        / (selected_picks as f64 + PRIOR_STRENGTH))
+    Ok(smooth_winrate(
+        selected_picks as f64,
+        selected_wins as f64,
+        prior_winrate,
+        PRIOR_STRENGTH,
+    ))
 }
 
 pub fn all_smoothed_winrate(rank_bucket: [bool; 8]) -> Result<HashMap<i32, f64>, rusqlite::Error> {
@@ -112,8 +151,12 @@ pub fn smoothed_winrate_counter(
 
     let prior_winrate =
         sigmoid(HERO_STRENGTH_WEIGHT * (logit(hero_a_all_winrate) - logit(hero_b_all_winrate)));
-    let matchup_winrate = (wins_for_a + MATCHUP_PRIOR_STRENGTH * prior_winrate)
-        / (games_played + MATCHUP_PRIOR_STRENGTH);
+    let matchup_winrate = smooth_winrate(
+        games_played,
+        wins_for_a,
+        prior_winrate,
+        MATCHUP_PRIOR_STRENGTH,
+    );
 
     if !rank_bucket.iter().any(|selected| *selected) {
         return Ok(matchup_winrate);
@@ -187,8 +230,12 @@ pub fn player_hero_winrate(hero_id: i32, games: i32, win: i32, rank: i32) -> Res
     let hero_rank_winrate =
         smoothed_winrate(hero_id, &rank_bucket).map_err(|error| error.to_string())?;
 
-    Ok((f64::from(win) + PLAYER_PRIOR_STRENGTH * hero_rank_winrate)
-        / (f64::from(games) + PLAYER_PRIOR_STRENGTH))
+    Ok(smooth_winrate(
+        f64::from(games),
+        f64::from(win),
+        hero_rank_winrate,
+        PLAYER_PRIOR_STRENGTH,
+    ))
 }
 
 pub fn sorted_hero_winrate(
@@ -239,4 +286,40 @@ pub fn sorted_hero_winrate(
     result[1].sort_by(|a, b| b.1.total_cmp(&a.1));
     result[2].sort_by(|a, b| b.1.total_cmp(&a.1));
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{calculate_smoothed_winrate, calculate_smoothed_winrate_meta, smooth_winrate};
+
+    #[test]
+    fn meta_winrate_uses_neutral_prior() {
+        assert_eq!(calculate_smoothed_winrate_meta(0, 0), 0.5);
+        assert_eq!(calculate_smoothed_winrate_meta(100, 75), 0.625);
+    }
+
+    #[test]
+    fn rank_winrate_uses_unselected_rank_as_prior() {
+        let mut games = [0; 8];
+        let mut wins = [0; 8];
+        games[0] = 10;
+        games[1] = 20;
+        wins[0] = 8;
+        wins[1] = 10;
+
+        assert_eq!(
+            calculate_smoothed_winrate(
+                games,
+                wins,
+                &[true, false, false, false, false, false, false, false]
+            ),
+            Ok(58.0 / 110.0),
+        );
+    }
+
+    #[test]
+    fn smoothing_supports_other_priors_and_strengths() {
+        assert_eq!(smooth_winrate(10.0, 8.0, 0.25, 20.0), 13.0 / 30.0);
+        assert_eq!(smooth_winrate(10.0, 8.0, 0.25, 200.0), 58.0 / 210.0);
+    }
 }

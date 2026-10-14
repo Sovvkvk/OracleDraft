@@ -42,6 +42,35 @@ type GameMatch = {
   match_id: number;
 };
 
+type HeroPoolItem = {
+  hero_id: number;
+  last_played: number;
+  games: number;
+  win: number;
+  with_games: number;
+  with_win: number;
+  against_games: number;
+  against_win: number;
+};
+
+type WardMap = {
+  obs: Record<string, Record<string, number>>;
+  sen: Record<string, Record<string, number>>;
+};
+
+type HeroWinrateResult = [number, number];
+
+type PlayerDetailPrefetch = {
+  heroes: BackendHeroInfo[];
+  heroPool: HeroPoolItem[];
+  wardMap: WardMap;
+  heroWinrateGroups: [
+    HeroWinrateResult[],
+    HeroWinrateResult[],
+    HeroWinrateResult[],
+  ];
+};
+
 type PlayerTeam = "radiant" | "dire";
 
 type PlayerSlotState = {
@@ -52,6 +81,7 @@ type PlayerSlotState = {
   searchResults: PlayerSearchResult[];
   selectedPlayer: PlayerProfile | null;
   recentMatches: GameMatch[];
+  prefetchedDetail: PlayerDetailPrefetch | null;
   isSearching: boolean;
   isLoadingPlayer: boolean;
   error: string;
@@ -95,7 +125,7 @@ type PlayerSlotProps = {
     slotNumber: number,
     event: ReactMouseEvent<HTMLButtonElement>,
   ) => void;
-  onClear: (slotNumber: number) => void;
+  onClear: (slotNumber: number) => Promise<void>;
 };
 
 type RankBucket = [
@@ -124,6 +154,7 @@ function createInitialPlayerSlot(slotNumber: number): PlayerSlotState {
     searchResults: [],
     selectedPlayer: null,
     recentMatches: [],
+    prefetchedDetail: null,
     isSearching: false,
     isLoadingPlayer: false,
     error: "",
@@ -138,6 +169,15 @@ function createInitialPlayerSlots() {
 
 function getErrorMessage(error: unknown) {
   return error instanceof Error ? error.message : String(error);
+}
+
+function getRankIndex(rankTier: number | null) {
+  if (!rankTier) {
+    return 0;
+  }
+
+  const tier = Math.floor(rankTier / 10);
+  return Math.min(Math.max(tier - 1, 0), 7);
 }
 
 function HeroCell({ hero, onSelect, onOpenContextMenu }: HeroCellProps) {
@@ -198,7 +238,7 @@ function PlayerSlot({
               <button
                 className="rank-player-clear-button"
                 type="button"
-                onClick={() => onClear(slot.slotNumber)}
+                onClick={() => void onClear(slot.slotNumber)}
               >
                 Change
               </button>
@@ -764,10 +804,45 @@ function Rank({ onBack }: RankProps) {
     }));
 
     try {
-      const [player, recentMatches] = await Promise.all([
+      const [
+        player,
+        recentMatches,
+        loadedHeroes,
+        loadedHeroPool,
+        loadedWardMap,
+      ] = await Promise.all([
         invoke<PlayerProfile>("serch_player", { id: accountId }),
         invoke<GameMatch[]>("recent_matches", { id: accountId }),
+        invoke<BackendHeroInfo[]>("get_all_hero_info"),
+        invoke<HeroPoolItem[]>("search_hero_pool", { id: accountId }),
+        invoke<WardMap>("search_ward_map", { id: accountId }),
       ]);
+      const loadedHeroWinrateGroups = await invoke<
+        [HeroWinrateResult[], HeroWinrateResult[], HeroWinrateResult[]]
+      >("get_sorted_hero_winrate", {
+        allHero: loadedHeroPool,
+        rank: getRankIndex(player.rank_tier),
+      });
+
+      const session = bpPoolSessionRef.current;
+      if (!session) {
+        throw new Error("BP pool is not initialized.");
+      }
+
+      const team: PlayerTeam = slotNumber <= 5 ? "radiant" : "dire";
+      const selectedAccountId = player.account_id ?? accountId;
+      const addPlayerOperation = session.pending
+        .catch(() => undefined)
+        .then(() =>
+          invoke<void>("add_bp_pool_player", {
+            poolId: session.poolId,
+            accountId: selectedAccountId,
+            heroPool: loadedHeroPool,
+            team,
+          }),
+        );
+      session.pending = addPlayerOperation;
+      await addPlayerOperation;
 
       const selectedPlayer: PlayerProfile = {
         rank_tier: player.rank_tier ?? null,
@@ -781,6 +856,12 @@ function Rank({ onBack }: RankProps) {
         query: "",
         selectedPlayer,
         recentMatches,
+        prefetchedDetail: {
+          heroes: loadedHeroes,
+          heroPool: loadedHeroPool,
+          wardMap: loadedWardMap,
+          heroWinrateGroups: loadedHeroWinrateGroups,
+        },
         isLoadingPlayer: false,
         error: "",
       }));
@@ -793,8 +874,48 @@ function Rank({ onBack }: RankProps) {
     }
   }
 
-  function clearPlayerSlot(slotNumber: number) {
-    updatePlayerSlot(slotNumber, () => createInitialPlayerSlot(slotNumber));
+  async function clearPlayerSlot(slotNumber: number) {
+    const slot = playerSlots.find((item) => item.slotNumber === slotNumber);
+    const accountId = slot?.selectedPlayer?.account_id;
+    const session = bpPoolSessionRef.current;
+
+    if (!slot || !accountId) {
+      updatePlayerSlot(slotNumber, () => createInitialPlayerSlot(slotNumber));
+      return;
+    }
+
+    if (!session) {
+      updatePlayerSlot(slotNumber, (current) => ({
+        ...current,
+        error: "BP pool is not initialized.",
+      }));
+      return;
+    }
+
+    const removePlayerOperation = session.pending
+      .catch(() => undefined)
+      .then(() =>
+        invoke<void>("remove_bp_pool_player", {
+          poolId: session.poolId,
+          accountId,
+          team: slot.team,
+        }),
+      );
+    session.pending = removePlayerOperation;
+
+    try {
+      await removePlayerOperation;
+      if (bpPoolSessionRef.current === session) {
+        updatePlayerSlot(slotNumber, () => createInitialPlayerSlot(slotNumber));
+      }
+    } catch (error) {
+      if (bpPoolSessionRef.current === session) {
+        updatePlayerSlot(slotNumber, (current) => ({
+          ...current,
+          error: `Failed to remove player: ${getErrorMessage(error)}`,
+        }));
+      }
+    }
   }
 
   async function openPlayerDetailWindow(player: PlayerProfile) {
@@ -844,6 +965,9 @@ function Rank({ onBack }: RankProps) {
     const windowOffsetX = event.screenX - event.clientX;
     const windowOffsetY = event.screenY - event.clientY;
     const session = bpPoolSessionRef.current;
+    const playerId = playerSlots.find(
+      (slot) => slot.slotNumber === slotNumber,
+    )?.selectedPlayer?.account_id ?? 0;
 
     if (!session) {
       setHeroPickerWindowError("BP pool is not initialized.");
@@ -903,6 +1027,7 @@ function Rank({ onBack }: RankProps) {
       poolId: session.poolId,
       team,
       position: String(position),
+      playerId: String(playerId),
     });
     const heroPickerWindow = new WebviewWindow(label, {
       url: `/?${pickerParams.toString()}`,
