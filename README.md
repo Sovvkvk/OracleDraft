@@ -4,6 +4,10 @@ A desktop **Dota 2 Captain's Mode (24-step) Ban/Pick assistant** built with **Ta
 
 OracleDraft combines public hero statistics, matchup & synergy matrices, role-position inference (Pos 1–5), player hero pools, and a Rust-powered **Monte Carlo Tree Search (MCTS)** engine to evaluate lineups and recommend picks and bans in real time.
 
+## Screenshot
+
+![OracleDraft BP Draft workspace](docs/images/oracledraft-main.png)
+
 ---
 
 ## Features
