@@ -1,0 +1,14 @@
+# Local API data cache
+api_data/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/*
+!.vscode/extensions.json
+
+# Environment & logs
+.env
+.env.*
+*.log

@@ -1,9 +1,0 @@
-{
-    "rust-analyzer.trace.server": "verbose",
-    "rust-analyzer.linkedProjects": [
-        "vibe-dota-desktop/src-tauri/Cargo.toml"
-    ],
-    "[rust]": {
-        "editor.defaultFormatter": "rust-lang.rust-analyzer"
-    }
-}
