@@ -209,8 +209,8 @@ impl Default for MctsConfig {
             prior_temperature: 1.0,
             uniform_prior_mix: 0.1,
             value_scale: 0.12,
-            position_weight: 0.15,
-            position_utility_weight: 0.15,
+            position_weight: 0.008,
+            position_utility_weight: 0.08,
             initial_active_actions: 8,
             widening_coefficient: 1.5,
             widening_exponent: 0.5,
@@ -433,6 +433,11 @@ pub(crate) fn apply_choice(pools: &BpPoolState, hero_id: i32) -> Result<DraftSta
         Operation::Ban(_) => pools.ban_hero(hero_id)?,
     }
 
+    draft_status(pools)
+}
+
+pub(crate) fn undo_choice(pools: &BpPoolState) -> Result<DraftStatus, String> {
+    pools.undo_last_operation()?;
     draft_status(pools)
 }
 
@@ -1086,15 +1091,16 @@ mod tests {
         }
         pools.set_sequence(generate_sequence(custom_ops).unwrap()).unwrap();
 
+        let position_utility_weight = MctsConfig::default().position_utility_weight;
         let base_state = State::from_live_pool(&pools).unwrap();
         let base_io = base_state
-            .scored_choices(0.15)
+            .scored_choices(position_utility_weight)
             .unwrap()
             .into_iter()
             .find(|c| c.hero_id == 91)
             .unwrap();
         let base_ban_io = empty_pick_state
-            .scored_choices(0.15)
+            .scored_choices(position_utility_weight)
             .unwrap()
             .into_iter()
             .find(|c| c.hero_id == 91)
@@ -1104,7 +1110,7 @@ mod tests {
         apply_choice(&pools, 52).unwrap();
         let ban_state = State::from_live_pool(&pools).unwrap();
         let ban_io = ban_state
-            .scored_choices(0.15)
+            .scored_choices(position_utility_weight)
             .unwrap()
             .into_iter()
             .find(|c| c.hero_id == 91)
@@ -1118,7 +1124,7 @@ mod tests {
         apply_choice(&pools, 1).unwrap();
         let pick_state = State::from_live_pool(&pools).unwrap();
         let pick_io = pick_state
-            .scored_choices(0.15)
+            .scored_choices(position_utility_weight)
             .unwrap()
             .into_iter()
             .find(|c| c.hero_id == 91)
@@ -1137,13 +1143,13 @@ mod tests {
         apply_choice(&pools, 105).unwrap();
         let ww_techies_state = State::from_live_pool(&pools).unwrap();
         let dazzle = ww_techies_state
-            .scored_choices(0.15)
+            .scored_choices(position_utility_weight)
             .unwrap()
             .into_iter()
             .find(|c| c.hero_id == 50)
             .unwrap();
         assert!(
-            dazzle.utility < -0.05 && dazzle.position_adjustment < -0.20,
+            dazzle.utility < -0.05 && dazzle.position_adjustment < -0.10,
             "Dazzle must remain strongly penalized after [WW, Techies], got {dazzle:?}"
         );
     }
@@ -1387,5 +1393,155 @@ mod tests {
             (pick_spectre.base_utility - base_spectre.base_utility).abs() < 1e-12,
             "expected unrelated Pos 1 Spectre utility unchanged by Pos 4 player"
         );
+    }
+
+    #[test]
+    fn mcts_completes_missing_role_instead_of_stacking_duplicate_roles() {
+        let rank_bucket = [false, false, false, false, false, false, true, true];
+        let config = MctsConfig::default();
+
+        // Missing Pos 1 (Radiant already has Puck Pos 2, Axe Pos 3, Nyx Pos 4, Dazzle Pos 5).
+        let need_carry = BpPoolState::default();
+        need_carry.create(rank_bucket).unwrap();
+        for (pos, &hero_id) in [13, 2, 88, 50].iter().enumerate() {
+            need_carry.select_hero(hero_id, "radiant", pos).unwrap();
+        }
+        for (pos, &hero_id) in [17, 96, 86, 5].iter().enumerate() {
+            need_carry.select_hero(hero_id, "dire", pos).unwrap();
+        }
+        for &ban_id in &[3, 7, 14, 16, 20, 22, 23, 25, 26, 27, 28, 29, 30, 31] {
+            need_carry.ban_hero(ban_id).unwrap();
+        }
+        let carry_report = run_prepared_search(prepare_search(&need_carry, config).unwrap()).unwrap();
+        let top_carry = carry_report.choices[0].hero_id;
+        need_carry.select_hero(top_carry, "radiant", 4).unwrap();
+        let carry_positions = need_carry
+            .snapshot()
+            .unwrap()
+            .assign_lineup_positions("radiant")
+            .unwrap()
+            .positions;
+        assert_eq!(
+            carry_positions[0],
+            Some(top_carry),
+            "expected MCTS to fill missing Pos 1 carry, got top_hero={top_carry}, assignment={carry_positions:?}"
+        );
+
+        // Missing Pos 5 (Radiant already has AM Pos 1, Puck Pos 2, Axe Pos 3, Nyx Pos 4).
+        let need_sup5 = BpPoolState::default();
+        need_sup5.create(rank_bucket).unwrap();
+        for (pos, &hero_id) in [1, 13, 2, 88].iter().enumerate() {
+            need_sup5.select_hero(hero_id, "radiant", pos).unwrap();
+        }
+        for (pos, &hero_id) in [44, 17, 96, 86].iter().enumerate() {
+            need_sup5.select_hero(hero_id, "dire", pos).unwrap();
+        }
+        for &ban_id in &[3, 7, 9, 14, 15, 16, 19, 21, 22, 23, 25, 29, 34, 35] {
+            need_sup5.ban_hero(ban_id).unwrap();
+        }
+        let sup5_report = run_prepared_search(prepare_search(&need_sup5, config).unwrap()).unwrap();
+        let top_sup5 = sup5_report.choices[0].hero_id;
+        need_sup5.select_hero(top_sup5, "radiant", 4).unwrap();
+        let sup5_positions = need_sup5
+            .snapshot()
+            .unwrap()
+            .assign_lineup_positions("radiant")
+            .unwrap()
+            .positions;
+        assert_eq!(
+            sup5_positions[4],
+            Some(top_sup5),
+            "expected MCTS to fill missing Pos 5 support, got top_hero={top_sup5}, assignment={sup5_positions:?}"
+        );
+    }
+
+    #[test]
+    fn undo_choice_reverts_ban_pick_and_terminal_step_without_losing_players() {
+        use crate::service::player::OneHeroInPool;
+
+        let rank_bucket = [false, false, false, false, false, false, true, true];
+        let pools = BpPoolState::default();
+        pools.create(rank_bucket).unwrap();
+
+        // Empty draft cannot undo.
+        assert!(undo_choice(&pools).is_err());
+
+        // Bind a Radiant player to ensure undoing choices preserves player preferences.
+        let player_pool = vec![OneHeroInPool {
+            hero_id: 1,
+            last_played: 1_700_000_000,
+            games: 120,
+            win: 78,
+            with_games: 0,
+            with_win: 0,
+            against_games: 0,
+            against_win: 0,
+        }];
+        pools
+            .set_player(Some(0), 7001, &player_pool, "radiant", Some(1))
+            .unwrap();
+
+        // Steps 1..=7 are bans, Step 8 is Radiant Pick, Step 9..=10 are Dire Picks in standard CM.
+        for ban_id in [3, 4, 5, 6, 7, 9, 10] {
+            apply_choice(&pools, ban_id).unwrap();
+        }
+        let before_pick = draft_status(&pools).unwrap();
+        assert_eq!(before_pick.step, 7);
+        assert_eq!(before_pick.current_team.as_deref(), Some("radiant"));
+        assert_eq!(before_pick.current_action.as_deref(), Some("pick"));
+
+        // Ban undo: revert the 7th ban and restore exact ban step.
+        let reverted_ban = undo_choice(&pools).unwrap();
+        assert_eq!(reverted_ban.step, 6);
+        assert_eq!(reverted_ban.current_action.as_deref(), Some("ban"));
+        assert_eq!(reverted_ban.radiant_bans.len() + reverted_ban.dire_bans.len(), 6);
+        apply_choice(&pools, 10).unwrap();
+
+        // Pick Radiant (Anti-Mage 1), then Dire (Axe 2), capture evaluation before Dire Pick.
+        let after_radiant = apply_choice(&pools, 1).unwrap();
+        let eval_after_radiant = evaluate_draft(&pools, None).unwrap();
+        assert_eq!(after_radiant.step, 8);
+        assert_eq!(after_radiant.radiant, vec![1]);
+
+        let after_dire = apply_choice(&pools, 2).unwrap();
+        assert_eq!(after_dire.step, 9);
+        assert_eq!(after_dire.dire, vec![2]);
+
+        // Undo Dire Pick -> exact status and evaluation match `after_radiant`.
+        let reverted_dire = undo_choice(&pools).unwrap();
+        let eval_reverted_dire = evaluate_draft(&pools, None).unwrap();
+        assert_eq!(reverted_dire.step, after_radiant.step);
+        assert_eq!(reverted_dire.dire, Vec::<i32>::new());
+        assert_eq!(reverted_dire.radiant, after_radiant.radiant);
+        assert_eq!(
+            reverted_dire.current_team,
+            after_radiant.current_team
+        );
+        assert!((eval_reverted_dire.advantage - eval_after_radiant.advantage).abs() < 1e-12);
+        assert!(eval_reverted_dire.radiant.player_utility > 0.0);
+
+        // Complete the full 24-step draft, then undo step 24 from terminal state.
+        let remaining_heroes = [11, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 25, 26, 27, 28];
+        for &hero_id in &remaining_heroes {
+            apply_choice(&pools, hero_id).unwrap();
+        }
+        let completed = draft_status(&pools).unwrap();
+        assert!(completed.complete);
+        assert_eq!(completed.step, 24);
+        assert!(pools.snapshot().unwrap().lineup_ids("radiant").unwrap().len() == 5);
+        assert!(pools.snapshot().unwrap().lineup_ids("dire").unwrap().len() == 5);
+
+        let reverted_terminal = undo_choice(&pools).unwrap();
+        assert!(!reverted_terminal.complete);
+        assert_eq!(reverted_terminal.step, 23);
+        assert_eq!(
+            reverted_terminal.radiant.len() + reverted_terminal.dire.len(),
+            9
+        );
+
+        // Re-apply an alternative final hero at step 24 cleanly.
+        let recompleted = apply_choice(&pools, 29).unwrap();
+        assert!(recompleted.complete);
+        assert_eq!(recompleted.step, 24);
     }
 }

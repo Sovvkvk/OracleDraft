@@ -50,6 +50,13 @@ pub(crate) fn apply_bp_confrontation_choice(
 }
 
 #[tauri::command]
+pub(crate) fn undo_bp_confrontation_choice(
+    state: tauri::State<'_, BpPoolState>,
+) -> Result<DraftStatus, String> {
+    bp_confrontation::undo_choice(&state)
+}
+
+#[tauri::command]
 pub(crate) fn set_bp_confrontation_sequence(
     state: tauri::State<'_, BpPoolState>,
     operations: Vec<DraftOperationView>,

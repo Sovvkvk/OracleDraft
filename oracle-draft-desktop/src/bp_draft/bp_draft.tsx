@@ -145,13 +145,29 @@ const DEFAULT_RANK_BUCKET: RankBucket = [
   true,
 ];
 
+const MIN_SEARCH_ITERATIONS = 100;
+const DEFAULT_SEARCH_ITERATIONS = 10_000;
+const MAX_SEARCH_ITERATIONS = 100_000;
+
 const SEARCH_CONFIG = {
-  iterations: 10_000,
+  iterations: DEFAULT_SEARCH_ITERATIONS,
   cPuct: 1.5,
   priorTemperature: 1,
   uniformPriorMix: 0.1,
   valueScale: 0.12,
 };
+
+function clampSearchIterations(rawValue: string): number | null {
+  const cleaned = rawValue.replace(/[,\s]/g, "");
+  if (!/^\d+$/.test(cleaned)) {
+    return null;
+  }
+  const parsed = Number.parseInt(cleaned, 10);
+  if (!Number.isSafeInteger(parsed)) {
+    return null;
+  }
+  return Math.min(MAX_SEARCH_ITERATIONS, Math.max(MIN_SEARCH_ITERATIONS, parsed));
+}
 
 const DEFAULT_VISIBLE_RECOMMENDATIONS = 12;
 
@@ -502,6 +518,11 @@ function BpDraft() {
   const standardSequenceRef = useRef<DraftOperation[] | null>(null);
   const poolQueueRef = useRef<Promise<void>>(Promise.resolve());
   const requestVersionRef = useRef(0);
+  const searchIterationsRef = useRef(DEFAULT_SEARCH_ITERATIONS);
+  const skipNextBlurCommitRef = useRef(false);
+  const [iterationsInput, setIterationsInput] = useState(
+    String(DEFAULT_SEARCH_ITERATIONS),
+  );
   const [rankBucket, setRankBucket] =
     useState<RankBucket>(DEFAULT_RANK_BUCKET);
   const [rankMenuOpen, setRankMenuOpen] = useState(false);
@@ -581,6 +602,15 @@ function BpDraft() {
   }, [heroes, query]);
   const pendingHero =
     pendingHeroId === null ? undefined : heroById.get(pendingHeroId);
+  const lastStepOperation =
+    draft && draft.step > 0 ? draft.sequence[draft.step - 1] : undefined;
+  const lastStepHeroId =
+    draft && draft.step > 0 ? completedHeroIdsByStep[draft.step - 1] : undefined;
+  const lastStepHero =
+    lastStepHeroId === undefined ? undefined : heroById.get(lastStepHeroId);
+  const undoTitle = lastStepOperation
+    ? `Undo ${teamLabel(lastStepOperation.team)} ${actionLabel(lastStepOperation.action)}${lastStepHero ? `: ${lastStepHero.localizedName}` : ""}`
+    : "Nothing to undo";
   const visitedChoices = useMemo(
     () => (report?.choices ?? []).filter((choice) => choice.visits > 0),
     [report],
@@ -657,8 +687,9 @@ function BpDraft() {
     return () => document.removeEventListener("mousedown", closeMenu);
   }, [sequenceMenuOpen]);
 
-  async function refreshDraft() {
+  async function refreshDraft(iterationsOverride?: number) {
     const requestVersion = ++requestVersionRef.current;
+    const iterations = iterationsOverride ?? searchIterationsRef.current;
     setIsSearchingDraft(true);
     setError("");
 
@@ -687,10 +718,10 @@ function BpDraft() {
         return;
       }
 
-      const nextReport = await invoke<MctsReport>(
-        "search_bp_confrontation",
-        SEARCH_CONFIG,
-      );
+      const nextReport = await invoke<MctsReport>("search_bp_confrontation", {
+        ...SEARCH_CONFIG,
+        iterations,
+      });
       if (requestVersion === requestVersionRef.current) {
         setReport(nextReport);
       }
@@ -703,6 +734,48 @@ function BpDraft() {
       if (requestVersion === requestVersionRef.current) {
         setIsSearchingDraft(false);
       }
+    }
+  }
+
+  function commitIterationsInput() {
+    const nextIterations = clampSearchIterations(iterationsInput);
+    if (nextIterations === null) {
+      setIterationsInput(String(searchIterationsRef.current));
+      return;
+    }
+
+    const formatted = String(nextIterations);
+    if (iterationsInput !== formatted) {
+      setIterationsInput(formatted);
+    }
+    if (nextIterations === searchIterationsRef.current) {
+      return;
+    }
+
+    searchIterationsRef.current = nextIterations;
+    if (draft && !draft.complete) {
+      void refreshDraft(nextIterations);
+    }
+  }
+
+  function handleIterationsBlur() {
+    if (skipNextBlurCommitRef.current) {
+      skipNextBlurCommitRef.current = false;
+      return;
+    }
+    commitIterationsInput();
+  }
+
+  function handleIterationsKeyDown(event: ReactKeyboardEvent<HTMLInputElement>) {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      commitIterationsInput();
+      event.currentTarget.blur();
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      skipNextBlurCommitRef.current = true;
+      setIterationsInput(String(searchIterationsRef.current));
+      event.currentTarget.blur();
     }
   }
 
@@ -810,6 +883,34 @@ function BpDraft() {
       await operation;
       setPendingHeroId(null);
       await refreshDraft();
+    } catch (caughtError) {
+      setError(getErrorMessage(caughtError));
+    } finally {
+      setIsApplying(false);
+    }
+  }
+
+  async function undoLastChoice() {
+    if (!draft || draft.step === 0 || isApplying) {
+      return;
+    }
+
+    requestVersionRef.current += 1;
+    setIsApplying(true);
+    setError("");
+    setPendingHeroId(null);
+
+    const operation = poolQueueRef.current
+      .catch(() => undefined)
+      .then(() => invoke<DraftStatus>("undo_bp_confrontation_choice"))
+      .then((nextDraft) => {
+        setDraft(nextDraft);
+      });
+    poolQueueRef.current = operation.then(() => undefined);
+
+    try {
+      await operation;
+      void refreshDraft();
     } catch (caughtError) {
       setError(getErrorMessage(caughtError));
     } finally {
@@ -1395,13 +1496,42 @@ function BpDraft() {
 
           <section className="bp-recommendations">
             <header>
-              <h2>Search Recommendations</h2>
-              <div className="bp-recommendations-meta">
-                {report && (
-                  <span>
-                    {report.iterations.toLocaleString()} iterations ·{" "}
-                    {report.nodes.toLocaleString()} nodes
+              <div className="bp-recommendations-heading">
+                <h2>Search Recommendations</h2>
+                <button
+                  className="bp-recommendations-undo"
+                  type="button"
+                  disabled={!draft || draft.step === 0 || isApplying}
+                  title={undoTitle}
+                  onClick={() => void undoLastChoice()}
+                >
+                  <span className="bp-recommendations-undo-icon" aria-hidden="true">
+                    ↶
                   </span>
+                  Undo
+                </button>
+              </div>
+              <div className="bp-recommendations-meta">
+                <label
+                  className="bp-recommendations-iterations"
+                  title={`MCTS iterations per step (${MIN_SEARCH_ITERATIONS.toLocaleString()}–${MAX_SEARCH_ITERATIONS.toLocaleString()}, press Enter or blur to apply)`}
+                >
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    aria-label="MCTS iterations"
+                    value={iterationsInput}
+                    disabled={isApplying}
+                    onChange={(event) =>
+                      setIterationsInput(event.target.value.replace(/[^\d]/g, ""))
+                    }
+                    onBlur={handleIterationsBlur}
+                    onKeyDown={handleIterationsKeyDown}
+                  />
+                  <span>iterations</span>
+                </label>
+                {report && (
+                  <span>· {report.nodes.toLocaleString()} nodes</span>
                 )}
                 {visitedChoices.length > DEFAULT_VISIBLE_RECOMMENDATIONS && (
                   <button

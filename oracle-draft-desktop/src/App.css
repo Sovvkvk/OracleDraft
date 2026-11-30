@@ -634,6 +634,7 @@ button {
 
 .bp-draft-toolbar > button,
 .bp-draft-toolbar-actions > button,
+.bp-recommendations-undo,
 .bp-draft-rank > button,
 .bp-draft-sequence > button {
   min-height: 34px;
@@ -641,6 +642,14 @@ button {
   box-shadow: none;
   font-size: 0.76rem;
   font-weight: 800;
+}
+
+.bp-draft-toolbar-actions > button:disabled,
+.bp-recommendations-undo:disabled,
+.bp-draft-sequence > button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  border-color: transparent;
 }
 
 .bp-draft-title {
@@ -1631,6 +1640,28 @@ button {
   font-size: 0.82rem;
 }
 
+.bp-recommendations-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.bp-recommendations-undo {
+  border: 1px solid #93c5fd;
+  border-radius: 5px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: #1d4ed8;
+  background-color: #eff6ff;
+}
+
+.bp-recommendations-undo .bp-recommendations-undo-icon {
+  color: inherit;
+  font-size: 1.25rem;
+  line-height: 1;
+}
+
 .bp-recommendations > header span {
   font-size: 0.6rem;
   font-weight: 700;
@@ -1641,6 +1672,32 @@ button {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+.bp-recommendations-iterations {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.bp-recommendations-iterations input {
+  width: 62px;
+  min-height: 22px;
+  padding: 1px 6px;
+  border: 1px solid #d1d5db;
+  border-radius: 4px;
+  box-sizing: border-box;
+  box-shadow: none;
+  text-align: right;
+  font-size: 0.62rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: #374151;
+  background-color: #ffffff;
+}
+
+.bp-recommendations-iterations input:focus {
+  border-color: #396cd8;
 }
 
 .bp-recommendations-toggle {
@@ -2209,6 +2266,22 @@ button {
     border-color: #4b5563;
     color: #e5e7eb;
     background-color: #374151;
+  }
+
+  .bp-recommendations-iterations input {
+    border-color: #4b5563;
+    color: #e5e7eb;
+    background-color: #374151;
+  }
+
+  .bp-recommendations-iterations input:focus {
+    border-color: #60a5fa;
+  }
+
+  .bp-recommendations-undo {
+    border-color: #3b82f6;
+    color: #bfdbfe;
+    background-color: rgba(37, 99, 235, 0.22);
   }
 
   .bp-player-role-select {

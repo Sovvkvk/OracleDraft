@@ -7,7 +7,7 @@
 //! and opponents' performance against the hero.
 
 use crate::service::database::{load_database_into_memory, InMemoryDatabase};
-use crate::service::draft_sequence::{DraftSequence, DRAFT_LENGTH};
+use crate::service::draft_sequence::{DraftSequence, Operation, DRAFT_LENGTH};
 use crate::service::hero_position::{
     assign_lineup_role_indices, best_existing_log_sums_excluding_position,
     best_lineup_position_log_sum_from_log_fits, best_lineup_position_log_sum_with_candidate,
@@ -264,6 +264,59 @@ impl BpPoolState {
         if !draft.banned.contains(&hero_id) {
             draft.banned.push(hero_id);
         }
+        Ok(())
+    }
+
+    pub(crate) fn undo_last_operation(&self) -> Result<(), String> {
+        let mut draft = self.draft.lock().map_err(|error| error.to_string())?;
+        let draft = draft
+            .as_mut()
+            .ok_or_else(|| "BP pool is not initialized.".to_string())?;
+
+        let radiant_count = draft.pool.radiant.len();
+        let dire_count = draft.pool.dire.len();
+        let banned_count = draft.banned.len();
+        let step = radiant_count + dire_count + banned_count;
+
+        if step == 0 {
+            return Err("There are no draft choices to undo.".to_string());
+        }
+        if step > draft.sequence.len() {
+            return Err(format!(
+                "Draft step must not exceed {}.",
+                draft.sequence.len()
+            ));
+        }
+
+        let (expected_radiant, expected_dire, expected_bans) =
+            draft.sequence.expected_counts_before(step);
+        if radiant_count != expected_radiant
+            || dire_count != expected_dire
+            || banned_count != expected_bans
+        {
+            return Err(format!(
+                "Draft state does not match step {step}: expected {expected_radiant} Radiant picks, \
+                 {expected_dire} Dire picks, and {expected_bans} bans; found {radiant_count}, \
+                 {dire_count}, and {banned_count}."
+            ));
+        }
+
+        let operation = draft
+            .sequence
+            .get(step - 1)
+            .ok_or_else(|| format!("Draft sequence does not contain step {step}."))?;
+        match operation {
+            Operation::Pick(team) => {
+                draft.pool.pop_last_hero(team.as_str())?;
+            }
+            Operation::Ban(_) => {
+                draft
+                    .banned
+                    .pop()
+                    .ok_or_else(|| "No banned hero is available to undo.".to_string())?;
+            }
+        }
+
         Ok(())
     }
 
@@ -1668,6 +1721,27 @@ impl BpPool {
         Ok(())
     }
 
+    fn pop_last_hero(&mut self, team: &str) -> Result<HeroScore, String> {
+        let removed = {
+            let selected_team = match team {
+                "radiant" => &mut self.radiant,
+                "dire" => &mut self.dire,
+                _ => return Err(String::from("Team name does not match.")),
+            };
+            let expected_position = selected_team
+                .len()
+                .checked_sub(1)
+                .ok_or_else(|| format!("No picked hero is available to undo for '{team}'."))?;
+            let remove_index = selected_team
+                .iter()
+                .position(|hero| hero.position == expected_position)
+                .unwrap_or(selected_team.len() - 1);
+            selected_team.remove(remove_index)
+        };
+        self.refresh_opposing_team_threat_counters(team)?;
+        Ok(removed)
+    }
+
     fn set_hero_threat_counter(&self, hero: &mut HeroScore, team: &str) -> Result<(), String> {
         match team {
             "radiant" => {
@@ -2679,24 +2753,25 @@ mod tests {
             state.ban_hero(banned_id).unwrap();
         }
 
+        let position_weight = crate::service::bp_confrontation::MctsConfig::default().position_weight;
         let brood_snapshot = {
             state.select_hero(61, "dire", 4).unwrap();
-            state.snapshot().unwrap().radiant_advantage(0.15).unwrap()
+            state.snapshot().unwrap().radiant_advantage(position_weight).unwrap()
         };
 
         let kotl_advantage = {
             state.select_hero(90, "dire", 4).unwrap();
-            state.snapshot().unwrap().radiant_advantage(0.15).unwrap()
+            state.snapshot().unwrap().radiant_advantage(position_weight).unwrap()
         };
 
         let viper_advantage = {
             state.select_hero(47, "dire", 4).unwrap();
-            state.snapshot().unwrap().radiant_advantage(0.15).unwrap()
+            state.snapshot().unwrap().radiant_advantage(position_weight).unwrap()
         };
 
         let sf_advantage = {
             state.select_hero(11, "dire", 4).unwrap();
-            state.snapshot().unwrap().radiant_advantage(0.15).unwrap()
+            state.snapshot().unwrap().radiant_advantage(position_weight).unwrap()
         };
 
         assert!(
@@ -2724,9 +2799,10 @@ mod tests {
             state.select_hero(hero_id, "dire", pos).unwrap();
         }
 
+        let position_weight = crate::service::bp_confrontation::MctsConfig::default().position_weight;
         let snapshot = state.snapshot().unwrap();
-        let eval = snapshot.evaluate_draft(0.15, 0.12).unwrap();
-        let direct_adv = snapshot.radiant_advantage(0.15).unwrap();
+        let eval = snapshot.evaluate_draft(position_weight, 0.12).unwrap();
+        let direct_adv = snapshot.radiant_advantage(position_weight).unwrap();
 
         assert!((eval.advantage - direct_adv).abs() < 1e-12);
         for team in [eval.radiant, eval.dire] {
@@ -3049,9 +3125,11 @@ mod tests {
             bound_state.select_hero(ally_id, "radiant", pos).unwrap();
         }
 
+        let position_weight =
+            crate::service::bp_confrontation::MctsConfig::default().position_weight;
         let snap = bound_state.snapshot().unwrap();
-        let eval = snap.evaluate_draft(0.15, 0.12).unwrap();
-        let adv = snap.radiant_advantage(0.15).unwrap();
+        let eval = snap.evaluate_draft(position_weight, 0.12).unwrap();
+        let adv = snap.radiant_advantage(position_weight).unwrap();
         assert!((eval.advantage - adv).abs() < 1e-12);
         assert!(
             (step_sum / radiant.len() as f64 - eval.radiant.utility).abs() < 1e-12,
@@ -3077,7 +3155,11 @@ mod tests {
         bound_state
             .set_player_roles("radiant", [None, Some(1), None, None, None])
             .unwrap();
-        let swapped_eval = bound_state.snapshot().unwrap().evaluate_draft(0.15, 0.12).unwrap();
+        let swapped_eval = bound_state
+            .snapshot()
+            .unwrap()
+            .evaluate_draft(position_weight, 0.12)
+            .unwrap();
         assert!(
             swapped_eval.radiant.player_utility < eval.radiant.player_utility,
             "moving Bounty Hunter player to Pos 1 (Spectre) should drop Bounty Hunter self bonus"
@@ -3090,8 +3172,64 @@ mod tests {
         bound_state
             .remove_player_slot(Some(0), 2001, "dire")
             .unwrap();
-        let cleared_eval = bound_state.snapshot().unwrap().evaluate_draft(0.15, 0.12).unwrap();
+        let cleared_eval = bound_state
+            .snapshot()
+            .unwrap()
+            .evaluate_draft(position_weight, 0.12)
+            .unwrap();
         assert_eq!(cleared_eval.radiant.player_utility, 0.0);
         assert_eq!(cleared_eval.dire.player_utility, 0.0);
+    }
+
+    #[test]
+    fn niche_off_role_penalty_is_calibrated_without_saturating_win_probability() {
+        let rank_bucket = [false, false, false, false, false, false, true, true];
+        let position_weight =
+            crate::service::bp_confrontation::MctsConfig::default().position_weight;
+
+        // Fill Pos 2..5 with specialized heroes so the 5th hero is forced into Pos 1.
+        let eval_with_forced_pos1 = |hero_id: i32| {
+            let state = BpPoolState::default();
+            state.create(rank_bucket).unwrap();
+            for (pos, &ally_id) in [hero_id, 13, 2, 88, 50].iter().enumerate() {
+                state.select_hero(ally_id, "radiant", pos).unwrap();
+            }
+            state
+                .snapshot()
+                .unwrap()
+                .evaluate_draft(position_weight, 0.12)
+                .unwrap()
+        };
+
+        let am_pos1 = eval_with_forced_pos1(1); // Standard Pos 1 carry
+        let bb_pos1 = eval_with_forced_pos1(99); // Niche Pos 1 (~5.6% role share)
+        let cm_pos1 = eval_with_forced_pos1(5); // Off-role support forced Pos 1 (<0.5% role share)
+
+        let pos_only_win_prob = |pos_score: f64| 0.5 * (1.0 + (pos_score / 0.12).tanh());
+        let bb_pos_prob = pos_only_win_prob(bb_pos1.radiant.position_score);
+        let cm_pos_prob = pos_only_win_prob(cm_pos1.radiant.position_score);
+
+        assert!(
+            am_pos1.radiant.position_score <= 0.0
+                && bb_pos1.radiant.position_score < am_pos1.radiant.position_score
+                && cm_pos1.radiant.position_score < bb_pos1.radiant.position_score,
+            "expected AM ({}) >= Bristleback ({}) > Crystal Maiden ({}) position score",
+            am_pos1.radiant.position_score,
+            bb_pos1.radiant.position_score,
+            cm_pos1.radiant.position_score
+        );
+        assert!(
+            bb_pos_prob > 0.38 && bb_pos_prob < 0.47,
+            "expected Bristleback Pos 1 isolated win probability in (0.38, 0.47), got {bb_pos_prob}"
+        );
+        assert!(
+            cm_pos_prob > 0.30 && cm_pos_prob < 0.40 && cm_pos_prob < bb_pos_prob,
+            "expected Crystal Maiden Pos 1 ({cm_pos_prob}) < Bristleback Pos 1 ({bb_pos_prob}) and within (0.30, 0.40)"
+        );
+        assert!(
+            bb_pos1.radiant_win_probability > 0.35 && bb_pos1.radiant_win_probability < 0.65,
+            "expected full-lineup win probability not saturated near 0.1%/99.9%, got {}",
+            bb_pos1.radiant_win_probability
+        );
     }
 }

@@ -31,7 +31,7 @@ OracleDraft combines public hero statistics, matchup & synergy matrices, role-po
 
 ## Download & Usage (Windows)
 
-1. Download the latest Windows installer (`OracleDraft_1.0.0_x64-setup.exe` or `OracleDraft_1.0.0_x64_en-US.msi`) from the [Releases](https://github.com/Sovvkvk/OracleDraft/releases) page.
+1. Download the latest Windows installer (`OracleDraft_*_x64-setup.exe` or `OracleDraft_*_x64_en-US.msi`) from the [Releases](https://github.com/Sovvkvk/OracleDraft/releases) page.
 2. Run the installer and launch **OracleDraft**.
    - On first launch, the bundled baseline database is copied into your local app data directory automatically.
 3. *(Optional)* **Updating hero & meta statistics**:

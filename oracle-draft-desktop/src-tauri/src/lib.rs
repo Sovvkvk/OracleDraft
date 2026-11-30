@@ -23,6 +23,7 @@ pub fn run() {
             command::bp_confrontation::get_bp_confrontation_state,
             command::bp_confrontation::evaluate_bp_confrontation,
             command::bp_confrontation::apply_bp_confrontation_choice,
+            command::bp_confrontation::undo_bp_confrontation_choice,
             command::bp_confrontation::set_bp_confrontation_sequence,
             command::ingest_static_data::update_all,
             command::ingest_static_data::update_hero_position,
